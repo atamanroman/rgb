@@ -277,6 +277,50 @@ func TestSearchesTrackedButIgnoredFile(t *testing.T) {
 	wantLines(t, out, []string{"git:main:secrets.txt:1:TODO rotate key"})
 }
 
+// An absolute path inside the searched directory must resolve to branch content, not to
+// whatever the working tree happens to hold.
+func TestAbsolutePathInsideRepoSearchesBranchContent(t *testing.T) {
+	dir := fixture(t)
+	out, code := runRgb(t, dir, "TODO only on dead-end", filepath.Join(dir, "only-here.txt"))
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	// only-here.txt exists on dead-end alone and is absent from the working tree.
+	wantLines(t, out, []string{"git:dead-end:only-here.txt:1:TODO only on dead-end"})
+}
+
+// Silently searching the real filesystem and reporting nothing is the worst outcome.
+func TestAbsolutePathOutsideRepoFails(t *testing.T) {
+	dir := fixture(t)
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "elsewhere.txt"), []byte("TODO elsewhere\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out, code := runRgb(t, dir, "TODO", outside)
+	if code != 2 {
+		t.Errorf("exit = %d, want 2 for a path outside the repository\noutput:\n%s", code, out)
+	}
+	if strings.Contains(out, "elsewhere") {
+		t.Errorf("must not report matches from outside the repository:\n%s", out)
+	}
+}
+
+// -f names a file on the host, so it must survive the path rewriting.
+func TestPatternFileArgumentIsNotRewritten(t *testing.T) {
+	dir := fixture(t)
+	patterns := filepath.Join(t.TempDir(), "patterns.txt")
+	if err := os.WriteFile(patterns, []byte("TODO drop\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out, code := runRgb(t, dir, "--refs", "refs/heads/main", "-f", patterns)
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0\noutput:\n%s", code, out)
+	}
+	wantLines(t, out, []string{"git:main:src/app.py:2:    # TODO drop this"})
+}
+
 // The same path at different content on different branches cannot share one directory.
 func TestPacksSplitConflictingVersionsOfAPath(t *testing.T) {
 	dir := fixture(t)

@@ -160,6 +160,20 @@ A tracked file that `.gitignore` also names is still searched, matching `git gre
 
 Bare repositories work, since nothing is read from a working tree.
 
+Paths and scope follow the directory you run rgb in, exactly as with rg and `git grep`.
+Run it in a subdirectory and only that subtree is searched, with paths reported relative to it.
+
+A path argument must live inside that directory.
+An absolute path pointing elsewhere is refused, because rgb searches branch content rather than the filesystem, and quietly searching your working copy instead would report matches that belong to no branch.
+
+```
+rgb 'TODO' src/
+```
+
+```
+cd ~/repo && rgb 'TODO' ~/repo/src
+```
+
 A filter matching nothing on some branches is normal and not an error.
 It only fails if it matches nothing on every branch, which is what a mistyped glob looks like.
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os/exec"
 	"slices"
 	"testing"
 )
@@ -137,6 +138,109 @@ func TestPackOwnerOfHandlesLineOrientedSuffixes(t *testing.T) {
 	}
 	if _, ok := subject.ownerOf("unknown.txt"); ok {
 		t.Error("unknown path should not resolve")
+	}
+}
+
+func TestValueFlagsComeFromRg(t *testing.T) {
+	if _, err := exec.LookPath("rg"); err != nil {
+		t.Skip("rg not installed")
+	}
+	flags := valueFlags("rg")
+	for _, expected := range []string{"-e", "-g", "-A", "--type", "--ignore-file"} {
+		if _, found := flags[expected]; !found {
+			t.Errorf("%s should be reported as taking a value", expected)
+		}
+	}
+	for _, unexpected := range []string{"-i", "--hidden", "-l"} {
+		if _, found := flags[unexpected]; found {
+			t.Errorf("%s does not take a value", unexpected)
+		}
+	}
+}
+
+func TestRebase(t *testing.T) {
+	root := "/repo"
+	takesValue := map[string]struct{}{
+		"-e": {}, "-f": {}, "-g": {}, "-A": {}, "--ignore-file": {},
+	}
+
+	cases := []struct {
+		name string
+		argv []string
+		want []string
+	}{
+		{
+			name: "path positional inside the root becomes relative",
+			argv: []string{"TODO", "/repo/src"},
+			want: []string{"TODO", "src"},
+		},
+		{
+			// Otherwise searching for a literal path string would be rewritten.
+			name: "the pattern is never rebased",
+			argv: []string{"/repo/src"},
+			want: []string{"/repo/src"},
+		},
+		{
+			name: "with -e every positional is a path",
+			argv: []string{"-e", "TODO", "/repo/src"},
+			want: []string{"-e", "TODO", "src"},
+		},
+		{
+			name: "flag values are left alone",
+			argv: []string{"-f", "/host/patterns.txt", "--ignore-file", "/host/ignore", "/repo/src"},
+			want: []string{"-f", "/host/patterns.txt", "--ignore-file", "/host/ignore", "src"},
+		},
+		{
+			name: "inline flag values are left alone",
+			argv: []string{"--ignore-file=/host/ignore", "TODO", "/repo/a"},
+			want: []string{"--ignore-file=/host/ignore", "TODO", "a"},
+		},
+		{
+			name: "a value that follows a numeric flag is still a value",
+			argv: []string{"-A", "2", "TODO", "/repo/a"},
+			want: []string{"-A", "2", "TODO", "a"},
+		},
+		{
+			name: "relative paths are untouched",
+			argv: []string{"TODO", "src/", "../sibling"},
+			want: []string{"TODO", "src/", "../sibling"},
+		},
+		{
+			name: "after -- the first positional is still the pattern",
+			argv: []string{"--", "/repo/src"},
+			want: []string{"--", "/repo/src"},
+		},
+		{
+			name: "nested path deeper than the root",
+			argv: []string{"TODO", "/repo/a/b/c.go"},
+			want: []string{"TODO", "a/b/c.go"},
+		},
+	}
+
+	for _, current := range cases {
+		got, err := rebase(current.argv, root, takesValue)
+		if err != nil {
+			t.Errorf("%s: rebase returned %v", current.name, err)
+			continue
+		}
+		if !slices.Equal(got, current.want) {
+			t.Errorf("%s:\n got %q\nwant %q", current.name, got, current.want)
+		}
+	}
+}
+
+// Silently searching the working copy is worse than refusing, so a path that cannot be
+// inside the branch content must fail loudly.
+func TestRebaseRejectsPathsOutsideTheRoot(t *testing.T) {
+	takesValue := map[string]struct{}{"-e": {}}
+	for _, argv := range [][]string{
+		{"TODO", "/elsewhere/build"},
+		{"TODO", "/"},
+		{"-e", "TODO", "/etc"},
+	} {
+		if _, err := rebase(argv, "/repo", takesValue); err == nil {
+			t.Errorf("rebase(%q) should have failed", argv)
+		}
 	}
 }
 

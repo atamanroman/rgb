@@ -54,6 +54,10 @@ Notes:
   files unless you pass --hidden. Since every materialized file is tracked by git,
   .gitignore rules never exclude anything.
 
+  Paths are relative to the directory you run rgb in, exactly as with rg and git grep,
+  and must live inside it. An absolute path elsewhere is refused rather than quietly
+  searched on disk, because only branch content is searched.
+
 Exit codes: 0 a match was found, 1 no match, 2 an error occurred.
 `
 
@@ -97,6 +101,19 @@ func run(argv []string) int {
 	rgBin, err := exec.LookPath(opts.rgBin)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "rgb: cannot find %s on PATH\n", opts.rgBin)
+		return 2
+	}
+
+	// git ls-tree reports paths relative to the working directory, so that is the root
+	// the materialized trees mirror and the root path arguments resolve against.
+	searchRoot, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "rgb: %s\n", err)
+		return 2
+	}
+	opts.rgArgs, err = rebase(opts.rgArgs, searchRoot, valueFlags(rgBin))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "rgb: %s\n", err)
 		return 2
 	}
 
@@ -162,7 +179,10 @@ func search(opts options, rgBin string, branches []branch) (bool, error) {
 		}
 	}
 
-	byBranch := attribute(searchPlan, results, warn)
+	byBranch, err := attribute(searchPlan, results)
+	if err != nil {
+		return false, err
+	}
 
 	out := bufio.NewWriter(os.Stdout)
 	defer out.Flush()
@@ -179,14 +199,17 @@ func search(opts options, rgBin string, branches []branch) (bool, error) {
 
 // attribute turns pack-relative hits back into per-branch hits, since a single searched
 // file can belong to many branches.
-func attribute(searchPlan *plan, results []treeResult, warn func(string)) map[string][]hit {
+//
+// A hit that maps to no branch means rg escaped the materialized tree and searched the
+// real filesystem, so reporting it would be a lie and dropping it would hide the
+// mistake. Both are worse than failing.
+func attribute(searchPlan *plan, results []treeResult) (map[string][]hit, error) {
 	byBranch := make(map[string][]hit)
 	for index, result := range results {
 		for _, found := range result.hits {
 			owner, known := searchPlan.packs[index].ownerOf(found.path)
 			if !known {
-				warn(fmt.Sprintf("cannot map rg output %q to a branch", found.path))
-				continue
+				return nil, fmt.Errorf("rg reported %q, which is not part of the searched branch content; paths must live inside the directory rgb runs in", found.path)
 			}
 			for _, name := range searchPlan.branchesFor[owner] {
 				byBranch[name] = append(byBranch[name], found)
@@ -203,7 +226,7 @@ func attribute(searchPlan *plan, results []treeResult, warn func(string)) map[st
 			return hits[i].line < hits[j].line
 		})
 	}
-	return byBranch
+	return byBranch, nil
 }
 
 // sharedNote reports an rg complaint only when every pack hit it, which separates a
