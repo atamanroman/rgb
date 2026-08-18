@@ -30,7 +30,62 @@ Every flag rgb does not recognize is handed to the real rg binary, so anything r
 go build -o ~/.local/bin/rgb .
 ```
 
+```
+just install
+```
+
 Needs `git` and `rg` on PATH.
+
+With Nix, both are wrapped into the binary, so nothing else is required.
+
+```
+nix run '.#'
+```
+
+```
+nix profile install '.#'
+```
+
+## Development
+
+```
+nix develop
+```
+
+```
+just setup-dev
+```
+
+`setup-dev` reports which tools are present and installs the lefthook pre-commit hook, which runs `just lint`.
+
+| Recipe | Effect |
+| --- | --- |
+| `just build` | build the binary into `./rgb` |
+| `just install` | build into `~/.local/bin/rgb` |
+| `just test` | run the test suite |
+| `just test-race` | run the test suite under the race detector |
+| `just lint` | check `gofmt` and run `go vet` |
+| `just format` | format the code |
+| `just check` | lint and test, what CI checks |
+| `just check-nix` | `nix flake check`, exactly what CI builds |
+
+## CI
+
+Buildbot evaluates the flake and builds every check, so there is no workflow file.
+
+| Check | Covers |
+| --- | --- |
+| `checks.build` | `go build` plus `go test ./...` in the sandbox |
+| `checks.race` | the test suite under the race detector |
+| `checks.lint` | `gofmt -l` and `go vet ./...` |
+
+The test suite runs hermetically inside the Nix sandbox, since `git` and `ripgrep` are declared as check inputs and the fixtures build their own throwaway repositories.
+
+Reproduce the whole thing locally with:
+
+```
+nix flake check -L
+```
 
 ## Usage
 
