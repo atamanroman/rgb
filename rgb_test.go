@@ -1,0 +1,287 @@
+package main
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+var rgbBinary string
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "rgb-test-")
+	if err != nil {
+		panic(err)
+	}
+	defer os.RemoveAll(dir)
+
+	rgbBinary = filepath.Join(dir, "rgb")
+	build := exec.Command("go", "build", "-o", rgbBinary, ".")
+	build.Stderr = os.Stderr
+	if err := build.Run(); err != nil {
+		panic(err)
+	}
+	os.Exit(m.Run())
+}
+
+// fixture builds a repo where main and release/1.2 share a tree, feature/auth adds a
+// file, and dead-end both removes and adds one.
+func fixture(t *testing.T) string {
+	t.Helper()
+	if _, err := exec.LookPath("rg"); err != nil {
+		t.Skip("rg not installed")
+	}
+
+	dir := t.TempDir()
+	write := func(path, content string) {
+		full := filepath.Join(dir, path)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+		}
+	}
+
+	git("init", "-q", "-b", "main", ".")
+	git("config", "user.email", "test@example.com")
+	git("config", "user.name", "test")
+	write("src/app.py", "def main():\n    # TODO drop this\n    return 1\n")
+	write("README.md", "# Notes\nTODO write docs\n")
+	write(".github/workflows/ci.yml", "name: ci\n# TODO cache deps\n")
+	git("add", "-A")
+	git("commit", "-qm", "one")
+	git("branch", "release/1.2")
+
+	git("switch", "-qc", "feature/auth")
+	write("src/auth.py", "def login():\n    # TODO verify token\n    pass\n")
+	git("add", "-A")
+	git("commit", "-qm", "two")
+
+	git("switch", "-qc", "dead-end", "main")
+	git("rm", "-q", "README.md")
+	write("only-here.txt", "TODO only on dead-end\n")
+	git("add", "-A")
+	git("commit", "-qm", "three")
+
+	git("switch", "-q", "main")
+	git("tag", "-a", "v1", "-m", "v1")
+	git("update-ref", "refs/remotes/origin/main", "refs/heads/main")
+	git("update-ref", "refs/remotes/origin/HEAD", "refs/heads/main")
+	return dir
+}
+
+func runRgb(t *testing.T, dir string, args ...string) (string, int) {
+	t.Helper()
+	cmd := exec.Command(rgbBinary, args...)
+	cmd.Dir = dir
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	stdout, err := cmd.Output()
+	code := exitCode(err)
+	if code < 0 {
+		t.Fatalf("running rgb: %v\n%s", err, stderr.String())
+	}
+	return string(stdout), code
+}
+
+func wantLines(t *testing.T, got string, want []string) {
+	t.Helper()
+	lines := []string{}
+	for _, line := range strings.Split(strings.TrimRight(got, "\n"), "\n") {
+		if line != "" {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) != len(want) {
+		t.Fatalf("got %d lines, want %d:\ngot:\n%s\nwant:\n%s",
+			len(lines), len(want), strings.Join(lines, "\n"), strings.Join(want, "\n"))
+	}
+	for index := range lines {
+		if lines[index] != want[index] {
+			t.Errorf("line %d:\n got %q\nwant %q", index, lines[index], want[index])
+		}
+	}
+}
+
+func TestSearchesEveryLocalBranch(t *testing.T) {
+	dir := fixture(t)
+	out, code := runRgb(t, dir, "TODO")
+	if code != 0 {
+		t.Errorf("exit = %d, want 0", code)
+	}
+	wantLines(t, out, []string{
+		"git:dead-end:only-here.txt:1:TODO only on dead-end",
+		"git:dead-end:src/app.py:2:    # TODO drop this",
+		"git:feature/auth:README.md:2:TODO write docs",
+		"git:feature/auth:src/app.py:2:    # TODO drop this",
+		"git:feature/auth:src/auth.py:2:    # TODO verify token",
+		"git:main:README.md:2:TODO write docs",
+		"git:main:src/app.py:2:    # TODO drop this",
+		"git:release/1.2:README.md:2:TODO write docs",
+		"git:release/1.2:src/app.py:2:    # TODO drop this",
+	})
+}
+
+// Branches sharing a path and blob must each still be reported.
+func TestReportsSharedFileUnderEveryBranch(t *testing.T) {
+	dir := fixture(t)
+	out, _ := runRgb(t, dir, "--all", "TODO drop")
+	wantLines(t, out, []string{
+		"git:dead-end:src/app.py:2:    # TODO drop this",
+		"git:feature/auth:src/app.py:2:    # TODO drop this",
+		"git:main:src/app.py:2:    # TODO drop this",
+		"git:origin/main:src/app.py:2:    # TODO drop this",
+		"git:release/1.2:src/app.py:2:    # TODO drop this",
+		"git:v1:src/app.py:2:    # TODO drop this",
+	})
+}
+
+func TestSkipsRemoteHeadSymref(t *testing.T) {
+	dir := fixture(t)
+	out, _ := runRgb(t, dir, "--remotes", "TODO drop")
+	if strings.Contains(out, "git:origin:") {
+		t.Errorf("origin/HEAD duplicated its target:\n%s", out)
+	}
+}
+
+func TestForwardsRgFlags(t *testing.T) {
+	dir := fixture(t)
+
+	out, _ := runRgb(t, dir, "--refs", "refs/heads/main", "-t", "py", "TODO")
+	wantLines(t, out, []string{"git:main:src/app.py:2:    # TODO drop this"})
+
+	out, _ = runRgb(t, dir, "--refs", "refs/heads/main", "-A1", "-B1", "TODO drop")
+	wantLines(t, out, []string{
+		"git:main:src/app.py-1-def main():",
+		"git:main:src/app.py:2:    # TODO drop this",
+		"git:main:src/app.py-3-    return 1",
+	})
+
+	out, _ = runRgb(t, dir, "--refs", "refs/heads/main", "-g", "src/**", "TODO")
+	wantLines(t, out, []string{"git:main:src/app.py:2:    # TODO drop this"})
+
+	out, _ = runRgb(t, dir, "--refs", "refs/heads/main", "--pcre2", "TODO(?= drop)")
+	wantLines(t, out, []string{"git:main:src/app.py:2:    # TODO drop this"})
+
+	out, _ = runRgb(t, dir, "--refs", "refs/heads/main", "-l", "TODO")
+	wantLines(t, out, []string{"git:main:README.md", "git:main:src/app.py"})
+
+	out, _ = runRgb(t, dir, "--refs", "refs/heads/main", "-c", "TODO")
+	wantLines(t, out, []string{"git:main:README.md:1", "git:main:src/app.py:1"})
+}
+
+// rg skips dotfiles in a working copy, so rgb must behave the same way.
+func TestHiddenFilesNeedTheHiddenFlag(t *testing.T) {
+	dir := fixture(t)
+	if _, code := runRgb(t, dir, "--refs", "refs/heads/main", "cache deps"); code != 1 {
+		t.Errorf("exit = %d, want 1 for hidden file without --hidden", code)
+	}
+	out, code := runRgb(t, dir, "--refs", "refs/heads/main", "--hidden", "cache deps")
+	if code != 0 {
+		t.Errorf("exit = %d, want 0", code)
+	}
+	wantLines(t, out, []string{"git:main:.github/workflows/ci.yml:2:# TODO cache deps"})
+}
+
+// A glob that matches on one branch but not others is normal, not an error.
+func TestFilterMatchingSomeBranchesSucceeds(t *testing.T) {
+	dir := fixture(t)
+	out, code := runRgb(t, dir, "TODO", "-g", "only-here.txt")
+	if code != 0 {
+		t.Errorf("exit = %d, want 0", code)
+	}
+	wantLines(t, out, []string{"git:dead-end:only-here.txt:1:TODO only on dead-end"})
+}
+
+func TestFilterMatchingNoBranchFails(t *testing.T) {
+	dir := fixture(t)
+	if _, code := runRgb(t, dir, "TODO", "-g", "nothing-anywhere"); code != 2 {
+		t.Errorf("exit = %d, want 2", code)
+	}
+}
+
+func TestExitCodes(t *testing.T) {
+	dir := fixture(t)
+	if _, code := runRgb(t, dir, "definitely-not-present"); code != 1 {
+		t.Errorf("no match: exit = %d, want 1", code)
+	}
+	if _, code := runRgb(t, dir, "--not-an-rg-flag", "x"); code != 2 {
+		t.Errorf("bad flag: exit = %d, want 2", code)
+	}
+	if _, code := runRgb(t, os.TempDir(), "TODO"); code != 2 {
+		t.Errorf("outside a repo: exit = %d, want 2", code)
+	}
+}
+
+func TestSearchesBareRepo(t *testing.T) {
+	source := fixture(t)
+	bare := filepath.Join(t.TempDir(), "bare.git")
+	clone := exec.Command("git", "clone", "-q", "--bare", source, bare)
+	if out, err := clone.CombinedOutput(); err != nil {
+		t.Fatalf("clone: %v\n%s", err, out)
+	}
+	out, code := runRgb(t, bare, "TODO drop")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	if !strings.Contains(out, "git:main:src/app.py:2:") {
+		t.Errorf("bare repo search missed main:\n%s", out)
+	}
+}
+
+func TestOutputIsDeterministic(t *testing.T) {
+	dir := fixture(t)
+	first, _ := runRgb(t, dir, "--all", "-A1", "TODO")
+	for range 4 {
+		again, _ := runRgb(t, dir, "--all", "-A1", "TODO")
+		if again != first {
+			t.Fatalf("output varied between runs:\n%s\n---\n%s", first, again)
+		}
+	}
+	serial, _ := runRgb(t, dir, "--all", "--jobs", "1", "-A1", "TODO")
+	if serial != first {
+		t.Errorf("--jobs 1 differed from parallel:\n%s\n---\n%s", serial, first)
+	}
+}
+
+// Tracked files are searched even when .gitignore names them, because a materialized
+// file is by definition tracked.
+func TestSearchesTrackedButIgnoredFile(t *testing.T) {
+	dir := fixture(t)
+	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("secrets.txt\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "secrets.txt"), []byte("TODO rotate key\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "-A"}, {"add", "-f", "secrets.txt"}, {"commit", "-qm", "ignored"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+		}
+	}
+
+	out, _ := runRgb(t, dir, "--refs", "refs/heads/main", "rotate key")
+	wantLines(t, out, []string{"git:main:secrets.txt:1:TODO rotate key"})
+}
+
+// The same path at different content on different branches cannot share one directory.
+func TestPacksSplitConflictingVersionsOfAPath(t *testing.T) {
+	dir := fixture(t)
+	out, _ := runRgb(t, dir, "--verbose", "--all", "TODO")
+	if !strings.Contains(out, "git:main:src/app.py:2:") {
+		t.Errorf("expected main's app.py in output:\n%s", out)
+	}
+}
