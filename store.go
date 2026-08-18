@@ -15,7 +15,7 @@ type store struct {
 	root      string
 	blobs     string
 	trees     string
-	reader    *blobReader
+	readers   map[string]*blobReader
 	extracted map[string]struct{}
 	warnMu    sync.Mutex
 	warn      func(string)
@@ -30,6 +30,7 @@ func newStore(warn func(string)) (*store, error) {
 		root:      root,
 		blobs:     filepath.Join(root, "blobs"),
 		trees:     filepath.Join(root, "trees"),
+		readers:   make(map[string]*blobReader),
 		extracted: make(map[string]struct{}),
 		warn:      warn,
 	}
@@ -39,13 +40,21 @@ func newStore(warn func(string)) (*store, error) {
 			return nil, err
 		}
 	}
-	reader, err := newBlobReader()
+	return s, nil
+}
+
+// readerFor keeps one cat-file process per repository, which beats a fork per blob when
+// hundreds of repositories are in play.
+func (s *store) readerFor(repoRoot string) (*blobReader, error) {
+	if reader, done := s.readers[repoRoot]; done {
+		return reader, nil
+	}
+	reader, err := newBlobReader(repoRoot)
 	if err != nil {
-		os.RemoveAll(root)
 		return nil, err
 	}
-	s.reader = reader
-	return s, nil
+	s.readers[repoRoot] = reader
+	return reader, nil
 }
 
 func (s *store) blobPath(oid string) string {
@@ -61,11 +70,15 @@ func (s *store) extractAll(searchPlan *plan) error {
 			if _, done := s.extracted[entry.oid]; done {
 				continue
 			}
+			reader, err := s.readerFor(entry.repoRoot)
+			if err != nil {
+				return err
+			}
 			path := s.blobPath(entry.oid)
 			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 				return err
 			}
-			if err := s.reader.writeTo(entry.oid, path); err != nil {
+			if err := reader.writeTo(entry.oid, path); err != nil {
 				return err
 			}
 			s.extracted[entry.oid] = struct{}{}
@@ -78,7 +91,7 @@ func (s *store) extractAll(searchPlan *plan) error {
 // paths so rg's own -g, -t and path arguments anchor exactly as in a working copy.
 // Safe to call concurrently: each tree owns its directory and the blobs are already
 // extracted, so only the warning channel is shared.
-func (s *store) checkout(id string, entries []blobEntry) (string, error) {
+func (s *store) checkout(id string, entries []fileKey) (string, error) {
 	dir := filepath.Join(s.trees, id)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
@@ -87,12 +100,12 @@ func (s *store) checkout(id string, entries []blobEntry) (string, error) {
 	// Re-walking every path component per file dominates the cost on wide trees.
 	made := map[string]struct{}{dir: {}}
 	for _, entry := range entries {
-		if !safeRelPath(entry.path) {
-			s.reportOnce(fmt.Sprintf("skipping unsafe path %q", entry.path))
+		if !safeRelPath(entry.packPath) {
+			s.reportOnce(fmt.Sprintf("skipping unsafe path %q", entry.packPath))
 			continue
 		}
 
-		dest := filepath.Join(dir, entry.path)
+		dest := filepath.Join(dir, entry.packPath)
 		parent := filepath.Dir(dest)
 		if _, done := made[parent]; !done {
 			if err := os.MkdirAll(parent, 0o700); err != nil {
@@ -106,7 +119,7 @@ func (s *store) checkout(id string, entries []blobEntry) (string, error) {
 			continue
 		} else if os.IsExist(err) {
 			// A case-insensitive filesystem cannot hold paths git considers distinct.
-			s.reportOnce(fmt.Sprintf("skipping %q, path collides on this filesystem", entry.path))
+			s.reportOnce(fmt.Sprintf("skipping %q, path collides on this filesystem", entry.packPath))
 			continue
 		}
 		if err := copyFile(source, dest); err != nil {
@@ -123,7 +136,9 @@ func (s *store) reportOnce(message string) {
 }
 
 func (s *store) close(keep bool) string {
-	s.reader.close()
+	for _, reader := range s.readers {
+		reader.close()
+	}
 	if keep {
 		return s.root
 	}

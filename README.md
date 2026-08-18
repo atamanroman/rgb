@@ -1,17 +1,37 @@
 # rgb
 
-Run ripgrep across every git branch, not just the one checked out.
+ripgrep everything, plus every git branch.
 
 ```
 rgb 'TODO'
 ```
 
 ```
-git:dead-end:only-here.txt:1:TODO only on dead-end
 git:feature/auth:src/auth.py:2:    # TODO verify token
 git:main:src/app.py:2:    # TODO drop this
 git:release/1.2:src/app.py:2:    # TODO drop this
+scratch.txt:1:TODO not committed yet
 ```
+
+rgb searches what rg searches, and wherever a git repository turns up it also searches every branch of it.
+Point it at any directory: one repository, a workspace holding two hundred of them, or a tree holding none.
+
+## Reading the output
+
+A line labelled `git:<branch>:` is committed on that branch.
+An unlabelled line exists only in your working copy, which is what makes untracked files and uncommitted edits stand out.
+
+A modified file has two versions and shows both.
+
+```
+config.yml:12:SKIP_DEPLOY = true
+git:main:config.yml:12:SKIP_DEPLOY = false
+```
+
+The first line is your uncommitted edit, the second is what is committed.
+Those are genuinely different bytes at the same path, not a duplicate.
+
+Output is grouped by path, then line, then branch, so every version of a file sits together and runs are byte-for-byte reproducible.
 
 ## Why not just git grep
 
@@ -23,6 +43,7 @@ git grep -n 'pattern' $(git for-each-ref --format='%(refname)' refs/heads)
 
 rgb exists for when you want ripgrep itself: `-t py`, `-g '!vendor/**'`, `--pcre2` lookarounds, `-A3`, rg's type definitions and its regex dialect.
 Every flag rgb does not recognize is handed to the real rg binary, so anything rg can do works here.
+It also does not care whether you are standing inside a repository, or whether the thing you point it at is one.
 
 ## Install
 
@@ -46,53 +67,16 @@ nix run '.#'
 nix profile install '.#'
 ```
 
-## Development
-
-```
-nix develop
-```
-
-```
-just setup-dev
-```
-
-`setup-dev` reports which tools are present and installs the lefthook pre-commit hook, which runs `just lint`.
-
-| Recipe | Effect |
-| --- | --- |
-| `just build` | build the binary into `./rgb` |
-| `just install` | build into `~/.local/bin/rgb` |
-| `just test` | run the test suite |
-| `just test-race` | run the test suite under the race detector |
-| `just lint` | check `gofmt` and run `go vet` |
-| `just format` | format the code |
-| `just check` | lint and test, what CI checks |
-| `just check-nix` | `nix flake check`, exactly what CI builds |
-
-## CI
-
-Buildbot evaluates the flake and builds every check, so there is no workflow file.
-
-| Check | Covers |
-| --- | --- |
-| `checks.build` | `go build` plus `go test ./...` in the sandbox |
-| `checks.race` | the test suite under the race detector |
-| `checks.lint` | `gofmt -l` and `go vet ./...` |
-
-The test suite runs hermetically inside the Nix sandbox, since `git` and `ripgrep` are declared as check inputs and the fixtures build their own throwaway repositories.
-
-Reproduce the whole thing locally with:
-
-```
-nix flake check -L
-```
-
 ## Usage
 
-Default is local branches.
+Default is local branches of every repository found.
 
 ```
 rgb 'TODO'
+```
+
+```
+rgb -i SKIP_DEPLOY ~/work
 ```
 
 Include remotes and tags.
@@ -121,10 +105,10 @@ rgb's own flags:
 | `--tags` | also search `refs/tags` |
 | `--all` | search heads, remotes and tags |
 | `--refs <pattern>` | search this ref pattern instead of the default, repeatable |
-| `--jobs <n>` | directories to search concurrently, default CPU count |
+| `--jobs <n>` | repositories and directories to handle concurrently |
 | `--rg <path>` | rg binary to use |
 | `--keep-temp` | keep the temporary directories and print their location |
-| `--verbose` | report branch, file and blob counts on stderr |
+| `--verbose` | report per-phase timings and counts on stderr |
 
 Everything else is forwarded to rg verbatim.
 Arguments after `--` are never interpreted by rgb, so a pattern that looks like an rgb flag still works.
@@ -134,50 +118,35 @@ Exit codes match rg: 0 a match was found, 1 no match, 2 an error occurred.
 ## How it works
 
 rg can only search bytes that exist as a file, and a file version on another branch is not on disk.
-`git ls-tree` names those files but cannot produce their content, so rgb writes the content out and lets the real rg walk it.
+`git ls-tree` names those files but cannot produce their content, so the content has to be written somewhere before rg can walk it.
 
-Done naively that is very wasteful.
-Branches overlap almost completely, so 30 branches of a 2000-file repo means 60,000 files written to search 2,029 distinct ones.
+Done naively that is hopeless at scale.
+A workspace of 212 repositories here holds 136,512 files at HEAD, so materializing every branch of every repository would mean writing well over a hundred thousand files to find a handful of matches.
 
-So rgb deduplicates on the pair git actually stores, `(path, blob)`.
-Two branches holding the same path at the same blob give rg byte-identical results, so the file is searched once and the hits are relabelled for each branch afterwards.
-A path needs a second directory only when branches disagree on its content, which makes the directory count the largest number of versions any single path has, not the number of branches.
+The way out is that most of those bytes are already on disk.
+A tracked file that is unmodified *is* its committed blob, so rg finds it in the ordinary worktree pass and the only thing missing is the label.
+rgb therefore searches the filesystem once, asks each repository which files are unmodified, and materializes only the versions no working copy holds: other branches, deleted files, and paths with uncommitted changes.
 
-Paths inside those directories are the real repo-relative paths, which is what keeps `-g`, `-t` and path arguments anchoring exactly as they would in a working copy.
+On that 212-repository tree it comes to 3,000 files instead of 136,512, a 45-fold reduction, which is what keeps the whole scan within a few times the cost of plain rg.
+
+Whatever does need materializing is deduplicated on the pair git actually stores, `(path, blob)`, and laid out mirroring the real directory structure, so `-g`, `-t` and path arguments anchor exactly as they would in a working copy.
 Blobs are written once and hardlinked into place.
 
-On a 30-branch, 2000-file repo this is about 18 times faster than materializing per branch, and roughly the speed of `git grep` over the same refs.
+Ask rgb where the time went with `--verbose`.
 
 ## Behavior worth knowing
 
-Only tracked, non-symlink files are searched.
+Branch content covers tracked, non-symlink files only.
 Submodules are not descended into.
 
-As in a real checkout, rg skips hidden files unless you pass `--hidden`.
+Branch content is searched whatever `.gitignore` says, because a tracked file is committed by definition.
+Your working copy is searched exactly as rg would search it, so hidden files still need `--hidden`.
 
-`.gitignore` never excludes anything, because every file rgb materializes is tracked by git.
-A tracked file that `.gitignore` also names is still searched, matching `git grep`.
+Bare repositories work, and are searched entirely from git since they have no working copy.
 
-Bare repositories work, since nothing is read from a working tree.
+Repositories nested inside another repository are not discovered, since the walk stops at each repository boundary.
 
-Paths and scope follow the directory you run rgb in, exactly as with rg and `git grep`.
-Run it in a subdirectory and only that subtree is searched, with paths reported relative to it.
-
-A path argument must live inside that directory.
-An absolute path pointing elsewhere is refused, because rgb searches branch content rather than the filesystem, and quietly searching your working copy instead would report matches that belong to no branch.
-
-```
-rgb 'TODO' src/
-```
-
-```
-cd ~/repo && rgb 'TODO' ~/repo/src
-```
-
-A filter matching nothing on some branches is normal and not an error.
-It only fails if it matches nothing on every branch, which is what a mistyped glob looks like.
-
-Output is sorted by branch, then path, then line, so runs are byte-for-byte reproducible and diffable.
+A filter that matches nothing is not an error, just no match.
 
 `--files`, `-l` and `-c` report per branch as expected.
 Whole-run aggregates such as `--stats` count the deduplicated set rather than per-branch totals.
@@ -185,7 +154,11 @@ Whole-run aggregates such as `--stats` count the deduplicated set rather than pe
 ## Tests
 
 ```
-go test ./...
+just test
 ```
 
-The suite builds the binary, creates throwaway repos covering shared trees, deleted files, tags, remote refs, hidden files, tracked-but-ignored files and bare clones, and checks output and exit codes end to end.
+```
+nix flake check -L
+```
+
+The suite builds the binary and creates throwaway repositories covering shared trees, deleted files, tags, remote refs, hidden files, tracked-but-ignored files, bare clones, untracked and modified files, directories that are not repositories, and workspaces holding several repositories at once.

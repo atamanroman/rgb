@@ -167,9 +167,13 @@ func (h hit) format(branchName string) string {
 	}
 
 	var out strings.Builder
-	out.WriteString("git:")
-	out.WriteString(branchName)
-	out.WriteString(":")
+	// No label means the bytes exist only in the working copy, and rg's own shape is
+	// exactly right for that.
+	if branchName != "" {
+		out.WriteString("git:")
+		out.WriteString(branchName)
+		out.WriteString(":")
+	}
 	out.WriteString(h.path)
 	if h.hasLine {
 		out.WriteString(separator)

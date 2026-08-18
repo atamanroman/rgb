@@ -6,38 +6,44 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
 const version = "0.1.0"
 
-const usage = `rgb ` + version + ` — run ripgrep across every git branch.
+const usage = `rgb ` + version + ` — ripgrep everything, plus every git branch.
 
 Usage:
-  rgb [rgb flags] <rg flags and pattern>
+  rgb [rgb flags] <rg flags and pattern> [paths]
 
-Materializes the tracked files of every branch into temporary directories and runs the
-real rg inside them, so every rg flag behaves as it would in a working copy. Results
-are printed as git:<branch>:<path>:<line>:<text>.
+Searches like rg does, and wherever a git repository turns up it also searches every
+branch of it. Any directory works, including one holding many repositories and one
+holding none.
 
-Branches overlap heavily, so a path is searched once per distinct content and the hits
-are reported under each branch holding it. Searching 30 branches usually costs about as
-much as searching one.
+A line labelled git:<branch>: is committed on that branch. An unlabelled line exists
+only in your working copy, so untracked files and uncommitted edits stand out. A
+modified file shows both: its version on disk unlabelled, its committed version
+labelled.
+
+  git:main:src/app.py:2:    # TODO drop this
+  scratch.txt:1:TODO not committed yet
 
 rgb flags:
   --remotes         also search refs/remotes
   --tags            also search refs/tags
   --all             search refs/heads, refs/remotes and refs/tags
   --refs <pattern>  search this ref pattern instead of the default (repeatable)
-  --jobs <n>        directories to search concurrently (default: CPU count)
+  --jobs <n>        repositories and directories to handle concurrently
   --rg <path>       rg binary to use (default: rg from PATH)
   --keep-temp       keep the temporary directories and print their location
-  --verbose         report branch, file and blob counts on stderr
+  --verbose         report per-phase timings and counts on stderr
   -h, --help        show this help
   --version         show the rgb version
 
@@ -46,17 +52,17 @@ never interpreted by rgb.
 
 Examples:
   rgb 'TODO'
+  rgb -i SKIP_DEPLOY ~/work
   rgb --all -t go -A2 'func main'
   rgb --refs 'refs/heads/feature/*' -i 'api_key'
 
 Notes:
-  Only tracked, non-symlink files are searched. As in a real checkout, rg skips hidden
-  files unless you pass --hidden. Since every materialized file is tracked by git,
-  .gitignore rules never exclude anything.
+  Branch content covers tracked, non-symlink files only, and is searched whatever
+  .gitignore says, since a tracked file is by definition committed. Your working copy is
+  searched exactly as rg would, so hidden files still need --hidden.
 
-  Paths are relative to the directory you run rgb in, exactly as with rg and git grep,
-  and must live inside it. An absolute path elsewhere is refused rather than quietly
-  searched on disk, because only branch content is searched.
+  Content that is committed and unmodified is searched once and labelled per branch, so
+  scanning many clean repositories costs little more than plain rg.
 
 Exit codes: 0 a match was found, 1 no match, 2 an error occurred.
 `
@@ -94,40 +100,19 @@ func run(argv []string) int {
 		return 2
 	}
 
-	if err := requireGitRepo(); err != nil {
-		fmt.Fprintf(os.Stderr, "rgb: %s\n", err)
-		return 2
-	}
 	rgBin, err := exec.LookPath(opts.rgBin)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "rgb: cannot find %s on PATH\n", opts.rgBin)
 		return 2
 	}
-
-	// git ls-tree reports paths relative to the working directory, so that is the root
-	// the materialized trees mirror and the root path arguments resolve against.
-	searchRoot, err := os.Getwd()
+	cwd, err := os.Getwd()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "rgb: %s\n", err)
 		return 2
 	}
-	opts.rgArgs, err = rebase(opts.rgArgs, searchRoot, valueFlags(rgBin))
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "rgb: %s\n", err)
-		return 2
-	}
+	cwd = resolve(cwd)
 
-	branches, err := listBranches(opts.refPatterns)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "rgb: %s\n", err)
-		return 2
-	}
-	if len(branches) == 0 {
-		fmt.Fprintf(os.Stderr, "rgb: no refs matched %s\n", strings.Join(opts.refPatterns, " "))
-		return 2
-	}
-
-	matched, err := search(opts, rgBin, branches)
+	matched, err := search(opts, rgBin, cwd)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "rgb: %s\n", err)
 		return 2
@@ -138,40 +123,174 @@ func run(argv []string) int {
 	return 0
 }
 
-func search(opts options, rgBin string, branches []branch) (bool, error) {
+// labelled is one output line: a hit plus the branch it belongs to, empty when the bytes
+// exist only in the working copy.
+type labelled struct {
+	hit    hit
+	branch string
+}
+
+func search(opts options, rgBin string, cwd string) (bool, error) {
 	warn := func(message string) {
 		if opts.verbose {
 			fmt.Fprintf(os.Stderr, "rgb: %s\n", message)
 		}
 	}
+	phase := timer(opts.verbose)
+
+	shape := classify(opts.rgArgs, valueFlags(rgBin))
+	requested := shape.searchPaths(opts.rgArgs)
+	absolute := make([]string, 0, len(requested))
+	for _, path := range requested {
+		if filepath.IsAbs(path) {
+			absolute = append(absolute, resolve(filepath.Clean(path)))
+			continue
+		}
+		absolute = append(absolute, resolve(filepath.Join(cwd, path)))
+	}
+
+	// The worktree pass is what makes rgb behave like rg: untracked files, files git
+	// ignores and directories that are not repositories at all are all covered by it.
+	worktree, err := searchTree(rgBin, cwd, opts.rgArgs)
+	if err != nil {
+		return false, err
+	}
+	phase("worktree search")
+	// Losing the file list only costs speed, since anything unaccounted for is then
+	// materialized from git instead of trusted on disk.
+	searched, err := listSearchedFiles(rgBin, cwd, shape.fileListArgs(opts.rgArgs))
+	if err != nil {
+		warn(fmt.Sprintf("cannot list searched files, materializing everything: %s", err))
+		searched = nil
+	}
+	phase("file list")
+
+	roots, err := discoverRepositories(absolute)
+	if err != nil {
+		return false, err
+	}
+	phase(fmt.Sprintf("discover %d repositories", len(roots)))
+	repos, err := describeAll(roots, opts.refPatterns, opts.jobs)
+	if err != nil {
+		return false, err
+	}
+	phase("describe repositories")
+
+	base := commonBase(absolute)
+	// One Rel per repository rather than per file; with a hundred thousand files the
+	// difference is seconds.
+	prefixes := make(map[string]string, len(repos))
+	for _, repo := range repos {
+		relative, err := filepath.Rel(base, repo.root)
+		if err != nil {
+			relative = repo.root
+		}
+		prefixes[repo.root] = relative
+	}
+	packPathOf := func(repo *repository, repoRelative string) string {
+		prefix := prefixes[repo.root]
+		if prefix == "." {
+			return repoRelative
+		}
+		return prefix + "/" + repoRelative
+	}
+	onDisk := func(repo *repository, repoRelative, oid string) bool {
+		if repo.oidOnDisk[repoRelative] != oid {
+			return false
+		}
+		_, covered := searched[repo.root+string(filepath.Separator)+repoRelative]
+		return covered
+	}
+
+	searchPlan := buildPlan(repos, packPathOf, onDisk)
+	phase("plan")
+	for _, repo := range repos {
+		if repo.treeErr != nil {
+			return false, repo.treeErr
+		}
+	}
+
+	lines, err := branchLines(opts, rgBin, warn, searchPlan, base, cwd, shape)
+	if err != nil {
+		return false, err
+	}
+	phase("branch search")
+	lines = append(lines, worktreeLines(worktree, repos, cwd)...)
+
+	sort.SliceStable(lines, func(i, j int) bool {
+		if lines[i].hit.path != lines[j].hit.path {
+			return lines[i].hit.path < lines[j].hit.path
+		}
+		if lines[i].hit.line != lines[j].hit.line {
+			return lines[i].hit.line < lines[j].hit.line
+		}
+		return lines[i].branch < lines[j].branch
+	})
+
+	out := bufio.NewWriter(os.Stdout)
+	defer out.Flush()
+	for _, line := range lines {
+		fmt.Fprintln(out, line.hit.format(line.branch))
+	}
+	return len(lines) > 0, nil
+}
+
+// worktreeLines labels the hits rg found on disk. Content that is committed and unmodified
+// is reported under each branch holding it, so only genuinely uncommitted bytes stay
+// unlabelled.
+func worktreeLines(worktree treeResult, repos []*repository, cwd string) []labelled {
+	var lines []labelled
+	for _, found := range worktree.hits {
+		absolute := found.path
+		if !filepath.IsAbs(absolute) {
+			absolute = filepath.Join(cwd, absolute)
+		}
+
+		branches := []string{""}
+		if repo := enclosing(repos, absolute); repo != nil {
+			if relative, err := filepath.Rel(repo.root, absolute); err == nil {
+				if onBranches := repo.branchesOnDisk(relative); len(onBranches) > 0 {
+					branches = onBranches
+				}
+			}
+		}
+		for _, name := range branches {
+			lines = append(lines, labelled{hit: found, branch: name})
+		}
+	}
+	return lines
+}
+
+// branchLines searches the content no working copy holds and labels it per branch.
+func branchLines(opts options, rgBin string, warn func(string), searchPlan *plan, base, cwd string, shape layout) ([]labelled, error) {
+	if len(searchPlan.packs) == 0 {
+		return nil, nil
+	}
 
 	blobStore, err := newStore(warn)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	defer stopCleanly(blobStore, opts.keepTemp)()
 
-	// A path held at the same blob by several branches gives rg identical results, so
-	// every distinct file is searched exactly once and its hits are relabelled per
-	// branch afterwards.
-	searchPlan, err := buildPlan(branches)
-	if err != nil {
-		return false, err
-	}
 	if err := blobStore.extractAll(searchPlan); err != nil {
-		return false, err
+		return nil, err
 	}
 	if opts.verbose {
-		fmt.Fprintf(os.Stderr, "rgb: %d branches, %d distinct files in %d packs, %d unique blobs\n",
-			len(branches), searchPlan.files, len(searchPlan.packs), len(blobStore.extracted))
+		fmt.Fprintf(os.Stderr, "rgb: extracted %d blobs\n", len(blobStore.extracted))
+	}
+	packArgs, err := shape.rebase(opts.rgArgs, cwd, base)
+	if err != nil {
+		return nil, err
+	}
+	if opts.verbose {
+		fmt.Fprintf(os.Stderr, "rgb: %d files not on disk, in %d packs, %d unique blobs\n",
+			searchPlan.files, len(searchPlan.packs), len(blobStore.extracted))
 	}
 
-	results, err := searchPacks(rgBin, opts, blobStore, searchPlan.packs)
+	results, err := searchPacks(rgBin, opts, blobStore, searchPlan.packs, packArgs)
 	if err != nil {
-		return false, err
-	}
-	if note := sharedNote(results); note != "" {
-		return false, fmt.Errorf("rg failed on every branch: %s", note)
+		return nil, err
 	}
 	for _, result := range results {
 		if result.note != "" {
@@ -179,54 +298,63 @@ func search(opts options, rgBin string, branches []branch) (bool, error) {
 		}
 	}
 
-	byBranch, err := attribute(searchPlan, results)
-	if err != nil {
-		return false, err
-	}
-
-	out := bufio.NewWriter(os.Stdout)
-	defer out.Flush()
-
-	matched := false
-	for _, current := range branches {
-		for _, found := range byBranch[current.name] {
-			fmt.Fprintln(out, found.format(current.name))
-			matched = true
-		}
-	}
-	return matched, nil
-}
-
-// attribute turns pack-relative hits back into per-branch hits, since a single searched
-// file can belong to many branches.
-//
-// A hit that maps to no branch means rg escaped the materialized tree and searched the
-// real filesystem, so reporting it would be a lie and dropping it would hide the
-// mistake. Both are worse than failing.
-func attribute(searchPlan *plan, results []treeResult) (map[string][]hit, error) {
-	byBranch := make(map[string][]hit)
+	var lines []labelled
 	for index, result := range results {
 		for _, found := range result.hits {
 			owner, known := searchPlan.packs[index].ownerOf(found.path)
 			if !known {
-				return nil, fmt.Errorf("rg reported %q, which is not part of the searched branch content; paths must live inside the directory rgb runs in", found.path)
+				return nil, fmt.Errorf("rg reported %q, which is not part of the searched content", found.path)
 			}
+			shown := found
+			shown.path = display(filepath.Join(base, found.path), cwd)
 			for _, name := range searchPlan.branchesFor[owner] {
-				byBranch[name] = append(byBranch[name], found)
+				lines = append(lines, labelled{hit: shown, branch: name})
 			}
 		}
 	}
+	return lines, nil
+}
 
-	for name := range byBranch {
-		hits := byBranch[name]
-		sort.SliceStable(hits, func(i, j int) bool {
-			if hits[i].path != hits[j].path {
-				return hits[i].path < hits[j].path
-			}
-			return hits[i].line < hits[j].line
-		})
+// display renders a path the way rg would have, relative when it sits under the working
+// directory and absolute otherwise.
+func display(absolute, cwd string) string {
+	relative, err := filepath.Rel(cwd, absolute)
+	if err != nil || strings.HasPrefix(relative, "..") {
+		return absolute
 	}
-	return byBranch, nil
+	return relative
+}
+
+func enclosing(repos []*repository, path string) *repository {
+	var deepest *repository
+	for _, repo := range repos {
+		if !within(repo.root, path) {
+			continue
+		}
+		if deepest == nil || len(repo.root) > len(deepest.root) {
+			deepest = repo
+		}
+	}
+	return deepest
+}
+
+// listSearchedFiles asks rg which files it walks, since only rg knows how its ignore
+// rules, globs and type filters combine. Anything it did not walk must be materialized
+// from git even when the working copy holds identical bytes.
+func listSearchedFiles(rgBin, cwd string, args []string) (map[string]struct{}, error) {
+	result, err := searchTree(rgBin, cwd, args)
+	if err != nil {
+		return nil, err
+	}
+	files := make(map[string]struct{}, len(result.hits))
+	for _, found := range result.hits {
+		path := found.path
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(cwd, path)
+		}
+		files[path] = struct{}{}
+	}
+	return files, nil
 }
 
 // sharedNote reports an rg complaint only when every pack hit it, which separates a
@@ -244,7 +372,7 @@ func sharedNote(results []treeResult) string {
 
 // searchPacks materializes and searches each pack in one worker, so linking a pack
 // overlaps with searching the packs already built.
-func searchPacks(rgBin string, opts options, blobStore *store, packs []pack) ([]treeResult, error) {
+func searchPacks(rgBin string, opts options, blobStore *store, packs []pack, packArgs []string) ([]treeResult, error) {
 	errs := make([]error, len(packs))
 	collected := make([]treeResult, len(packs))
 
@@ -260,7 +388,7 @@ func searchPacks(rgBin string, opts options, blobStore *store, packs []pack) ([]
 					errs[index] = err
 					continue
 				}
-				collected[index], errs[index] = searchTree(rgBin, dir, opts.rgArgs)
+				collected[index], errs[index] = searchTree(rgBin, dir, packArgs)
 			}
 		}()
 	}
@@ -389,4 +517,53 @@ func parseArgs(argv []string) (options, error) {
 	}
 
 	return opts, nil
+}
+
+// timer reports how long each phase took, which is the only way to tell whether a slow
+// run is spent in rg, in git or in materializing files.
+func timer(enabled bool) func(string) {
+	if !enabled {
+		return func(string) {}
+	}
+	last := time.Now()
+	return func(name string) {
+		now := time.Now()
+		fmt.Fprintf(os.Stderr, "rgb: %-28s %6dms\n", name, now.Sub(last).Milliseconds())
+		last = now
+	}
+}
+
+// describeAll inspects repositories concurrently, since each one costs several git
+// invocations and a tree of hundreds of repositories is otherwise dominated by that wait.
+func describeAll(roots []string, refPatterns []string, jobs int) ([]*repository, error) {
+	described := make([]*repository, len(roots))
+	errs := make([]error, len(roots))
+
+	queue := make(chan int)
+	var wg sync.WaitGroup
+	for range min(jobs, max(len(roots), 1)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for index := range queue {
+				described[index], errs[index] = describe(roots[index], refPatterns)
+			}
+		}()
+	}
+	for index := range roots {
+		queue <- index
+	}
+	close(queue)
+	wg.Wait()
+
+	var repos []*repository
+	for index, err := range errs {
+		if err != nil {
+			return nil, err
+		}
+		if described[index] != nil {
+			repos = append(repos, described[index])
+		}
+	}
+	return repos, nil
 }

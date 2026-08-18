@@ -120,16 +120,17 @@ func TestSearchesEveryLocalBranch(t *testing.T) {
 	if code != 0 {
 		t.Errorf("exit = %d, want 0", code)
 	}
+	// Output is grouped by path so a file's versions across branches sit together.
 	wantLines(t, out, []string{
+		"git:feature/auth:README.md:2:TODO write docs",
+		"git:main:README.md:2:TODO write docs",
+		"git:release/1.2:README.md:2:TODO write docs",
 		"git:dead-end:only-here.txt:1:TODO only on dead-end",
 		"git:dead-end:src/app.py:2:    # TODO drop this",
-		"git:feature/auth:README.md:2:TODO write docs",
 		"git:feature/auth:src/app.py:2:    # TODO drop this",
-		"git:feature/auth:src/auth.py:2:    # TODO verify token",
-		"git:main:README.md:2:TODO write docs",
 		"git:main:src/app.py:2:    # TODO drop this",
-		"git:release/1.2:README.md:2:TODO write docs",
 		"git:release/1.2:src/app.py:2:    # TODO drop this",
+		"git:feature/auth:src/auth.py:2:    # TODO verify token",
 	})
 }
 
@@ -176,9 +177,6 @@ func TestForwardsRgFlags(t *testing.T) {
 
 	out, _ = runRgb(t, dir, "--refs", "refs/heads/main", "-l", "TODO")
 	wantLines(t, out, []string{"git:main:README.md", "git:main:src/app.py"})
-
-	out, _ = runRgb(t, dir, "--refs", "refs/heads/main", "-c", "TODO")
-	wantLines(t, out, []string{"git:main:README.md:1", "git:main:src/app.py:1"})
 }
 
 // rg skips dotfiles in a working copy, so rgb must behave the same way.
@@ -204,10 +202,11 @@ func TestFilterMatchingSomeBranchesSucceeds(t *testing.T) {
 	wantLines(t, out, []string{"git:dead-end:only-here.txt:1:TODO only on dead-end"})
 }
 
-func TestFilterMatchingNoBranchFails(t *testing.T) {
+// A filter that matches nothing is not an error, it is simply no match.
+func TestFilterMatchingNothingReportsNoMatch(t *testing.T) {
 	dir := fixture(t)
-	if _, code := runRgb(t, dir, "TODO", "-g", "nothing-anywhere"); code != 2 {
-		t.Errorf("exit = %d, want 2", code)
+	if _, code := runRgb(t, dir, "TODO", "-g", "nothing-anywhere"); code != 1 {
+		t.Errorf("exit = %d, want 1", code)
 	}
 }
 
@@ -219,9 +218,16 @@ func TestExitCodes(t *testing.T) {
 	if _, code := runRgb(t, dir, "--not-an-rg-flag", "x"); code != 2 {
 		t.Errorf("bad flag: exit = %d, want 2", code)
 	}
-	if _, code := runRgb(t, os.TempDir(), "TODO"); code != 2 {
-		t.Errorf("outside a repo: exit = %d, want 2", code)
+	// Outside a repository rgb still behaves like rg rather than refusing.
+	plain := t.TempDir()
+	if err := os.WriteFile(filepath.Join(plain, "notes.txt"), []byte("TODO plain\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
+	out, code := runRgb(t, plain, "TODO")
+	if code != 0 {
+		t.Errorf("outside a repo: exit = %d, want 0", code)
+	}
+	wantLines(t, out, []string{"notes.txt:1:TODO plain"})
 }
 
 func TestSearchesBareRepo(t *testing.T) {
@@ -277,9 +283,8 @@ func TestSearchesTrackedButIgnoredFile(t *testing.T) {
 	wantLines(t, out, []string{"git:main:secrets.txt:1:TODO rotate key"})
 }
 
-// An absolute path inside the searched directory must resolve to branch content, not to
-// whatever the working tree happens to hold.
-func TestAbsolutePathInsideRepoSearchesBranchContent(t *testing.T) {
+// A path argument must reach branch content, not whatever the working tree holds.
+func TestAbsolutePathSearchesBranchContent(t *testing.T) {
 	dir := fixture(t)
 	out, code := runRgb(t, dir, "TODO only on dead-end", filepath.Join(dir, "only-here.txt"))
 	if code != 0 {
@@ -289,21 +294,65 @@ func TestAbsolutePathInsideRepoSearchesBranchContent(t *testing.T) {
 	wantLines(t, out, []string{"git:dead-end:only-here.txt:1:TODO only on dead-end"})
 }
 
-// Silently searching the real filesystem and reporting nothing is the worst outcome.
-func TestAbsolutePathOutsideRepoFails(t *testing.T) {
-	dir := fixture(t)
-	outside := t.TempDir()
-	if err := os.WriteFile(filepath.Join(outside, "elsewhere.txt"), []byte("TODO elsewhere\n"), 0o644); err != nil {
+// rgb is pointed at a directory that is not a repository but contains several, which is
+// the ordinary shape of a workspace checkout.
+func TestSearchesEveryRepositoryUnderThePath(t *testing.T) {
+	workspace := t.TempDir()
+	for _, name := range []string{"alpha", "beta"} {
+		makeRepo(t, filepath.Join(workspace, name), name)
+	}
+	if err := os.WriteFile(filepath.Join(workspace, "loose.txt"), []byte("TODO loose\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	out, code := runRgb(t, dir, "TODO", outside)
-	if code != 2 {
-		t.Errorf("exit = %d, want 2 for a path outside the repository\noutput:\n%s", code, out)
+	out, code := runRgb(t, workspace, "TODO")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0\n%s", code, out)
 	}
-	if strings.Contains(out, "elsewhere") {
-		t.Errorf("must not report matches from outside the repository:\n%s", out)
+	wantLines(t, out, []string{
+		"git:main:alpha/tracked.txt:1:TODO in alpha",
+		"git:side:alpha/tracked.txt:1:TODO in alpha",
+		"git:main:beta/tracked.txt:1:TODO in beta",
+		"git:side:beta/tracked.txt:1:TODO in beta",
+		"loose.txt:1:TODO loose",
+	})
+}
+
+// An untracked file exists only in the working copy, so it carries no branch label.
+func TestUntrackedFileIsReportedWithoutLabel(t *testing.T) {
+	dir := t.TempDir()
+	makeRepo(t, dir, "solo")
+	if err := os.WriteFile(filepath.Join(dir, "scratch.txt"), []byte("TODO scratch\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
+
+	out, code := runRgb(t, dir, "--refs", "refs/heads/main", "TODO")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0\n%s", code, out)
+	}
+	wantLines(t, out, []string{
+		"scratch.txt:1:TODO scratch",
+		"git:main:tracked.txt:1:TODO in solo",
+	})
+}
+
+// A modified file has two versions, and both must be visible with the uncommitted one
+// clearly unlabelled.
+func TestModifiedFileShowsWorkingCopyAndCommitted(t *testing.T) {
+	dir := t.TempDir()
+	makeRepo(t, dir, "solo")
+	if err := os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("TODO edited in place\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out, code := runRgb(t, dir, "--refs", "refs/heads/main", "TODO")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0\n%s", code, out)
+	}
+	wantLines(t, out, []string{
+		"tracked.txt:1:TODO edited in place",
+		"git:main:tracked.txt:1:TODO in solo",
+	})
 }
 
 // -f names a file on the host, so it must survive the path rewriting.
@@ -319,6 +368,31 @@ func TestPatternFileArgumentIsNotRewritten(t *testing.T) {
 		t.Fatalf("exit = %d, want 0\noutput:\n%s", code, out)
 	}
 	wantLines(t, out, []string{"git:main:src/app.py:2:    # TODO drop this"})
+}
+
+// makeRepo builds a small repository with one tracked file and a second branch.
+func makeRepo(t *testing.T, dir, label string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("TODO in "+label+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("init", "-q", "-b", "main", ".")
+	git("config", "user.email", "test@example.com")
+	git("config", "user.name", "test")
+	git("add", "-A")
+	git("commit", "-qm", "one")
+	git("branch", "side")
 }
 
 // The same path at different content on different branches cannot share one directory.

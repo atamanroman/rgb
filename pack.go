@@ -1,61 +1,65 @@
 package main
 
-import "sort"
+import (
+	"sort"
+	"strings"
+)
 
-// pair is a file as git stores it. Two branches holding the same path at the same blob
-// are indistinguishable to rg, so the pair is the unit of work rgb deduplicates on.
-type pair struct {
-	path string
-	oid  string
+// fileKey identifies one version of one file: where it came from, which blob it is, and
+// where it sits in the mirrored layout rg walks. Two branches sharing a key give rg
+// identical results, so a key is searched at most once.
+type fileKey struct {
+	packPath string
+	repoRoot string
+	oid      string
 }
 
-// pack is a set of pairs with no repeated path, so it can be materialized as one
-// directory of real repo-relative paths.
+// pack is a set of keys with no repeated path, so it can be materialized as one
+// directory whose layout mirrors the real one.
 type pack struct {
-	files []blobEntry
-	owner map[string]string
+	files []fileKey
+	owner map[string]fileKey
 }
 
 type plan struct {
 	packs       []pack
-	branchesFor map[pair][]string
+	branchesFor map[fileKey][]string
 	files       int
 }
 
-// buildPlan groups every distinct file across all branches into as few packs as
-// possible. A path needs a second pack only when branches disagree on its content, so
-// the pack count is the largest number of versions any single path has, not the number
-// of branches.
-func buildPlan(branches []branch) (*plan, error) {
-	entriesByTree := make(map[string][]blobEntry)
-	for _, current := range branches {
-		if _, done := entriesByTree[current.tree]; done {
-			continue
+// buildPlan collects every file version that is not already readable on disk. Content the
+// working copy holds unmodified is found by the worktree pass instead, which is what keeps
+// scanning hundreds of clean repositories close to the cost of plain rg.
+func buildPlan(repos []*repository, packPathOf func(*repository, string) string, onDisk func(*repository, string, string) bool) *plan {
+	built := &plan{branchesFor: make(map[fileKey][]string)}
+
+	for _, repo := range repos {
+		for _, current := range repo.branches {
+			for _, entry := range repo.entriesFor(current.tree) {
+				key := fileKey{
+					packPath: packPathOf(repo, entry.path),
+					repoRoot: repo.root,
+					oid:      entry.oid,
+				}
+				if onDisk(repo, entry.path, entry.oid) {
+					// Already searched in the worktree pass; only the label is missing.
+					repo.labelOnDisk(entry.path, current.name)
+					continue
+				}
+				built.branchesFor[key] = append(built.branchesFor[key], current.name)
+			}
 		}
-		entries, err := listTree(current.tree)
-		if err != nil {
-			return nil, err
-		}
-		entriesByTree[current.tree] = entries
 	}
 
-	result := &plan{branchesFor: make(map[pair][]string)}
-	for _, current := range branches {
-		for _, entry := range entriesByTree[current.tree] {
-			key := pair{path: entry.path, oid: entry.oid}
-			result.branchesFor[key] = append(result.branchesFor[key], current.name)
-		}
+	for _, key := range sortedKeys(built.branchesFor) {
+		built.assign(key)
 	}
-
-	for _, key := range sortedPairs(result.branchesFor) {
-		result.assign(key)
-	}
-	return result, nil
+	return built
 }
 
-func (p *plan) assign(key pair) {
+func (p *plan) assign(key fileKey) {
 	for index := range p.packs {
-		if _, taken := p.packs[index].owner[key.path]; taken {
+		if _, taken := p.packs[index].owner[key.packPath]; taken {
 			continue
 		}
 		p.packs[index].add(key)
@@ -63,42 +67,47 @@ func (p *plan) assign(key pair) {
 		return
 	}
 
-	fresh := pack{owner: make(map[string]string)}
+	fresh := pack{owner: make(map[string]fileKey)}
 	fresh.add(key)
 	p.packs = append(p.packs, fresh)
 	p.files++
 }
 
-func (p *pack) add(key pair) {
-	p.owner[key.path] = key.oid
-	p.files = append(p.files, blobEntry{oid: key.oid, path: key.path})
+func (p *pack) add(key fileKey) {
+	p.owner[key.packPath] = key
+	p.files = append(p.files, key)
 }
 
 // ownerOf maps a line of rg output back to the file it came from. Line-oriented modes
 // such as -c append their own suffix, so the longest matching path prefix wins.
-func (p *pack) ownerOf(reported string) (pair, bool) {
-	if oid, found := p.owner[reported]; found {
-		return pair{path: reported, oid: oid}, true
+func (p *pack) ownerOf(reported string) (fileKey, bool) {
+	// rg prefixes results with ./ when it is given . as the path to search.
+	reported = strings.TrimPrefix(reported, "./")
+	if key, found := p.owner[reported]; found {
+		return key, true
 	}
 	for cut := len(reported) - 1; cut > 0; cut-- {
 		if reported[cut] != ':' {
 			continue
 		}
-		if oid, found := p.owner[reported[:cut]]; found {
-			return pair{path: reported[:cut], oid: oid}, true
+		if key, found := p.owner[reported[:cut]]; found {
+			return key, true
 		}
 	}
-	return pair{}, false
+	return fileKey{}, false
 }
 
-func sortedPairs(from map[pair][]string) []pair {
-	keys := make([]pair, 0, len(from))
+func sortedKeys(from map[fileKey][]string) []fileKey {
+	keys := make([]fileKey, 0, len(from))
 	for key := range from {
 		keys = append(keys, key)
 	}
 	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].path != keys[j].path {
-			return keys[i].path < keys[j].path
+		if keys[i].packPath != keys[j].packPath {
+			return keys[i].packPath < keys[j].packPath
+		}
+		if keys[i].repoRoot != keys[j].repoRoot {
+			return keys[i].repoRoot < keys[j].repoRoot
 		}
 		return keys[i].oid < keys[j].oid
 	})

@@ -1,7 +1,9 @@
 package main
 
 import (
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"testing"
 )
@@ -124,16 +126,19 @@ func TestHitFormat(t *testing.T) {
 }
 
 func TestPackOwnerOfHandlesLineOrientedSuffixes(t *testing.T) {
-	subject := pack{owner: map[string]string{"src/app.py": "aaa", "a:b.txt": "bbb"}}
+	subject := pack{owner: map[string]fileKey{
+		"src/app.py": {packPath: "src/app.py", oid: "aaa"},
+		"a:b.txt":    {packPath: "a:b.txt", oid: "bbb"},
+	}}
 
 	if owner, ok := subject.ownerOf("src/app.py"); !ok || owner.oid != "aaa" {
 		t.Errorf("exact path lookup failed: %+v %v", owner, ok)
 	}
 	// -c appends :count, and a path may itself contain a colon.
-	if owner, ok := subject.ownerOf("src/app.py:3"); !ok || owner.path != "src/app.py" {
+	if owner, ok := subject.ownerOf("src/app.py:3"); !ok || owner.packPath != "src/app.py" {
 		t.Errorf("count suffix lookup failed: %+v %v", owner, ok)
 	}
-	if owner, ok := subject.ownerOf("a:b.txt:7"); !ok || owner.path != "a:b.txt" {
+	if owner, ok := subject.ownerOf("a:b.txt:7"); !ok || owner.packPath != "a:b.txt" {
 		t.Errorf("colon in path lookup failed: %+v %v", owner, ok)
 	}
 	if _, ok := subject.ownerOf("unknown.txt"); ok {
@@ -158,88 +163,123 @@ func TestValueFlagsComeFromRg(t *testing.T) {
 	}
 }
 
-func TestRebase(t *testing.T) {
-	root := "/repo"
+func TestClassifySeparatesPatternFromPaths(t *testing.T) {
 	takesValue := map[string]struct{}{
 		"-e": {}, "-f": {}, "-g": {}, "-A": {}, "--ignore-file": {},
 	}
 
 	cases := []struct {
-		name string
-		argv []string
-		want []string
+		name         string
+		argv         []string
+		wantPattern  int
+		wantPathArgs []string
 	}{
 		{
-			name: "path positional inside the root becomes relative",
-			argv: []string{"TODO", "/repo/src"},
-			want: []string{"TODO", "src"},
+			name:         "first positional is the pattern",
+			argv:         []string{"TODO", "src", "docs"},
+			wantPattern:  0,
+			wantPathArgs: []string{"src", "docs"},
 		},
 		{
-			// Otherwise searching for a literal path string would be rewritten.
-			name: "the pattern is never rebased",
-			argv: []string{"/repo/src"},
-			want: []string{"/repo/src"},
+			name:         "with -e every positional is a path",
+			argv:         []string{"-e", "TODO", "src"},
+			wantPattern:  -1,
+			wantPathArgs: []string{"src"},
 		},
 		{
-			name: "with -e every positional is a path",
-			argv: []string{"-e", "TODO", "/repo/src"},
-			want: []string{"-e", "TODO", "src"},
+			name:         "flag values are not positionals",
+			argv:         []string{"-A", "2", "-g", "*.go", "TODO", "src"},
+			wantPattern:  4,
+			wantPathArgs: []string{"src"},
 		},
 		{
-			name: "flag values are left alone",
-			argv: []string{"-f", "/host/patterns.txt", "--ignore-file", "/host/ignore", "/repo/src"},
-			want: []string{"-f", "/host/patterns.txt", "--ignore-file", "/host/ignore", "src"},
+			name:         "inline flag values are not positionals",
+			argv:         []string{"--ignore-file=/host/ignore", "TODO"},
+			wantPattern:  1,
+			wantPathArgs: nil,
 		},
 		{
-			name: "inline flag values are left alone",
-			argv: []string{"--ignore-file=/host/ignore", "TODO", "/repo/a"},
-			want: []string{"--ignore-file=/host/ignore", "TODO", "a"},
-		},
-		{
-			name: "a value that follows a numeric flag is still a value",
-			argv: []string{"-A", "2", "TODO", "/repo/a"},
-			want: []string{"-A", "2", "TODO", "a"},
-		},
-		{
-			name: "relative paths are untouched",
-			argv: []string{"TODO", "src/", "../sibling"},
-			want: []string{"TODO", "src/", "../sibling"},
-		},
-		{
-			name: "after -- the first positional is still the pattern",
-			argv: []string{"--", "/repo/src"},
-			want: []string{"--", "/repo/src"},
-		},
-		{
-			name: "nested path deeper than the root",
-			argv: []string{"TODO", "/repo/a/b/c.go"},
-			want: []string{"TODO", "a/b/c.go"},
+			name:         "after -- the first positional is still the pattern",
+			argv:         []string{"--", "-weird", "src"},
+			wantPattern:  1,
+			wantPathArgs: []string{"src"},
 		},
 	}
 
 	for _, current := range cases {
-		got, err := rebase(current.argv, root, takesValue)
-		if err != nil {
-			t.Errorf("%s: rebase returned %v", current.name, err)
-			continue
+		got := classify(current.argv, takesValue)
+		if got.patternIndex != current.wantPattern {
+			t.Errorf("%s: patternIndex = %d, want %d", current.name, got.patternIndex, current.wantPattern)
 		}
-		if !slices.Equal(got, current.want) {
-			t.Errorf("%s:\n got %q\nwant %q", current.name, got, current.want)
+		var paths []string
+		for _, index := range got.pathIndexes {
+			paths = append(paths, current.argv[index])
+		}
+		if !slices.Equal(paths, current.wantPathArgs) {
+			t.Errorf("%s: paths = %q, want %q", current.name, paths, current.wantPathArgs)
 		}
 	}
 }
 
-// Silently searching the working copy is worse than refusing, so a path that cannot be
-// inside the branch content must fail loudly.
-func TestRebaseRejectsPathsOutsideTheRoot(t *testing.T) {
-	takesValue := map[string]struct{}{"-e": {}}
-	for _, argv := range [][]string{
-		{"TODO", "/elsewhere/build"},
-		{"TODO", "/"},
-		{"-e", "TODO", "/etc"},
-	} {
-		if _, err := rebase(argv, "/repo", takesValue); err == nil {
-			t.Errorf("rebase(%q) should have failed", argv)
+// With no path given rg searches the working directory, and so must rgb.
+func TestClassifyDefaultsToWorkingDirectory(t *testing.T) {
+	shape := classify([]string{"TODO"}, nil)
+	if paths := shape.searchPaths([]string{"TODO"}); !slices.Equal(paths, []string{"."}) {
+		t.Errorf("searchPaths = %q, want [.]", paths)
+	}
+}
+
+// The pattern must not reach an rg invocation that only lists files.
+func TestFileListArgsDropThePattern(t *testing.T) {
+	argv := []string{"-i", "TODO", "src"}
+	shape := classify(argv, nil)
+	got := shape.fileListArgs(argv)
+	want := []string{"--files", "-i", "src"}
+	if !slices.Equal(got, want) {
+		t.Errorf("fileListArgs = %q, want %q", got, want)
+	}
+}
+
+func TestRebaseMirrorsPathsUnderTheBase(t *testing.T) {
+	argv := []string{"TODO", "/work/repo/src", "other"}
+	shape := classify(argv, nil)
+	got, err := shape.rebase(argv, "/work", "/work")
+	if err != nil {
+		t.Fatalf("rebase: %v", err)
+	}
+	want := []string{"TODO", "repo/src", "other"}
+	if !slices.Equal(got, want) {
+		t.Errorf("rebase = %q, want %q", got, want)
+	}
+}
+
+func TestCommonBase(t *testing.T) {
+	root := t.TempDir()
+	deep := filepath.Join(root, "a", "b")
+	other := filepath.Join(root, "a", "c")
+	for _, dir := range []string{deep, other} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	file := filepath.Join(deep, "f.txt")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		paths []string
+		want  string
+	}{
+		{[]string{deep}, deep},
+		{[]string{deep, other}, filepath.Join(root, "a")},
+		{[]string{deep, filepath.Join(deep, "nested")}, deep},
+		// A file argument contributes its directory.
+		{[]string{file}, deep},
+	}
+	for _, current := range cases {
+		if got := commonBase(current.paths); got != current.want {
+			t.Errorf("commonBase(%q) = %q, want %q", current.paths, got, current.want)
 		}
 	}
 }

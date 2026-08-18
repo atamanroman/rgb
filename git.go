@@ -23,7 +23,12 @@ type blobEntry struct {
 }
 
 func gitOutput(args ...string) ([]byte, error) {
+	return gitOutputIn("", args...)
+}
+
+func gitOutputIn(dir string, args ...string) ([]byte, error) {
 	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -37,18 +42,11 @@ func gitOutput(args ...string) ([]byte, error) {
 	return stdout.Bytes(), nil
 }
 
-func requireGitRepo() error {
-	if _, err := gitOutput("rev-parse", "--git-dir"); err != nil {
-		return fmt.Errorf("not a git repository")
-	}
-	return nil
-}
-
-// listBranches resolves every ref under the given patterns to the tree it points at,
+// listBranchesIn resolves every ref under the given patterns to the tree it points at,
 // so bare repos and annotated tags work without a checkout.
-func listBranches(patterns []string) ([]branch, error) {
+func listBranchesIn(dir string, patterns []string) ([]branch, error) {
 	args := append([]string{"for-each-ref", "--format=%(tree)%09%(*tree)%09%(refname)%09%(refname:short)"}, patterns...)
-	out, err := gitOutput(args...)
+	out, err := gitOutputIn(dir, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -77,8 +75,8 @@ func listBranches(patterns []string) ([]branch, error) {
 	return branches, nil
 }
 
-func listTree(tree string) ([]blobEntry, error) {
-	out, err := gitOutput("ls-tree", "-r", "-z", tree)
+func listTreeIn(dir, tree string) ([]blobEntry, error) {
+	out, err := gitOutputIn(dir, "ls-tree", "-r", "-z", "--full-tree", tree)
 	if err != nil {
 		return nil, err
 	}
@@ -111,8 +109,9 @@ type blobReader struct {
 	stdout *bufio.Reader
 }
 
-func newBlobReader() (*blobReader, error) {
+func newBlobReader(dir string) (*blobReader, error) {
 	cmd := exec.Command("git", "cat-file", "--batch")
+	cmd.Dir = dir
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err

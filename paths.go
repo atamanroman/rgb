@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -77,17 +78,16 @@ func unquote(line string) string {
 	return bare.String()
 }
 
-// rebase rewrites path arguments so they address the materialized tree rather than the
-// real filesystem. Without it rg resolves an absolute path against the working copy,
-// searches bytes that belong to no branch, and reports paths that cannot be attributed.
-//
-// Path arguments are told apart from the pattern the way rg does it: the first
-// positional is the pattern unless -e or -f supplied one, and everything after it is a
-// path. Existence on disk is deliberately not consulted, because a file that only
-// exists on another branch is exactly what rgb is for.
-func rebase(args []string, searchRoot string, takesValue map[string]struct{}) ([]string, error) {
-	rebased := make([]string, len(args))
-	copy(rebased, args)
+// layout records which arguments are the pattern and which are paths, told apart the way
+// rg does it: the first positional is the pattern unless -e or -f supplied one, and
+// every positional after that is a path.
+type layout struct {
+	patternIndex int
+	pathIndexes  []int
+}
+
+func classify(args []string, takesValue map[string]struct{}) layout {
+	found := layout{patternIndex: -1}
 
 	patternCameFromFlag := false
 	for _, arg := range args {
@@ -98,7 +98,6 @@ func rebase(args []string, searchRoot string, takesValue map[string]struct{}) ([
 		}
 	}
 
-	positionals := 0
 	expectValue := false
 	flagsEnded := false
 	for index, arg := range args {
@@ -120,17 +119,136 @@ func rebase(args []string, searchRoot string, takesValue map[string]struct{}) ([
 			}
 		}
 
-		positionals++
-		isPattern := !patternCameFromFlag && positionals == 1
-		if isPattern || !filepath.IsAbs(arg) {
+		if !patternCameFromFlag && found.patternIndex < 0 {
+			found.patternIndex = index
 			continue
 		}
+		found.pathIndexes = append(found.pathIndexes, index)
+	}
+	return found
+}
 
-		relative, err := filepath.Rel(searchRoot, arg)
-		if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
-			return nil, fmt.Errorf("%s is outside %s; rgb searches the branch content of the repository it runs in, so cd there first", arg, searchRoot)
+// searchPaths returns the paths rg would walk, defaulting to the working directory the
+// way rg does when given none.
+func (l layout) searchPaths(args []string) []string {
+	if len(l.pathIndexes) == 0 {
+		return []string{"."}
+	}
+	paths := make([]string, 0, len(l.pathIndexes))
+	for _, index := range l.pathIndexes {
+		paths = append(paths, args[index])
+	}
+	return paths
+}
+
+// rebase rewrites the path arguments to address the mirrored layout the packs are built
+// in, so rg resolves them against materialized branch content instead of the real files.
+func (l layout) rebase(args []string, cwd, base string) ([]string, error) {
+	rebased := make([]string, len(args))
+	copy(rebased, args)
+
+	for _, index := range l.pathIndexes {
+		absolute := args[index]
+		if !filepath.IsAbs(absolute) {
+			absolute = filepath.Join(cwd, absolute)
+		}
+		// The base was derived from resolved paths, so these must be resolved too or the
+		// two disagree wherever a symlink such as /var is involved.
+		absolute = resolve(absolute)
+		relative, err := filepath.Rel(base, absolute)
+		if err != nil {
+			return nil, fmt.Errorf("cannot place %s under %s: %w", args[index], base, err)
 		}
 		rebased[index] = relative
 	}
+	if len(l.pathIndexes) == 0 {
+		relative, err := filepath.Rel(base, cwd)
+		if err != nil {
+			return nil, err
+		}
+		rebased = append(rebased, relative)
+	}
 	return rebased, nil
+}
+
+// Flags that shape output rather than traversal. Listing files does not accept them,
+// and several refuse to run without a pattern, which the file list pass drops.
+var outputOnlyFlags = map[string]struct{}{
+	"-l": {}, "--files-with-matches": {}, "--files-without-match": {},
+	"-c": {}, "--count": {}, "--count-matches": {},
+	"-o": {}, "--only-matching": {}, "--vimgrep": {}, "--json": {},
+	"--passthru": {}, "--stats": {}, "-r": {}, "--replace": {},
+	"--heading": {}, "--no-heading": {},
+}
+
+// fileListArgs turns the arguments into an rg invocation that only lists the files rg
+// would search. Asking rg directly is the sole reliable way to know which files the
+// worktree pass covered, since that depends on ignore rules, globs and type filters.
+func (l layout) fileListArgs(args []string) []string {
+	listed := []string{"--files"}
+	skipValue := false
+	for index, arg := range args {
+		if skipValue {
+			skipValue = false
+			continue
+		}
+		if index == l.patternIndex {
+			continue
+		}
+		name, _, inline := strings.Cut(arg, "=")
+		if _, dropped := outputOnlyFlags[name]; dropped {
+			// -r takes a value that would otherwise look like a path.
+			skipValue = !inline && (name == "-r" || name == "--replace")
+			continue
+		}
+		listed = append(listed, arg)
+	}
+	return listed
+}
+
+// commonBase is the deepest directory containing every search path, and becomes the root
+// the materialized layout mirrors.
+func commonBase(paths []string) string {
+	if len(paths) == 0 {
+		return string(filepath.Separator)
+	}
+
+	base := paths[0]
+	if info, err := os.Stat(base); err != nil || !info.IsDir() {
+		base = filepath.Dir(base)
+	}
+	for _, path := range paths[1:] {
+		for !within(base, path) {
+			parent := filepath.Dir(base)
+			if parent == base {
+				return base
+			}
+			base = parent
+		}
+	}
+	return base
+}
+
+// resolve follows symlinks so that paths from git, from the walk and from the shell can
+// be compared. On macOS /tmp and /var are symlinks, so without this the same directory
+// has two names and nothing lines up.
+func resolve(path string) string {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	// The path need not exist: a file living only on another branch is the ordinary case
+	// here, so the closest existing ancestor is resolved and the rest kept as given.
+	parent := filepath.Dir(path)
+	if parent == path {
+		return path
+	}
+	return filepath.Join(resolve(parent), filepath.Base(path))
+}
+
+func within(base, path string) bool {
+	relative, err := filepath.Rel(base, path)
+	if err != nil {
+		return false
+	}
+	return relative == "." || !strings.HasPrefix(relative, "..")
 }
