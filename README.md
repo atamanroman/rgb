@@ -47,6 +47,18 @@ It also does not care whether you are standing inside a repository, or whether t
 
 ## Install
 
+Homebrew, built from source against main.
+
+```
+brew install --HEAD atamanroman/taps/rgb
+```
+
+The formula is head-only, so a later update has to be told to look at upstream.
+
+```
+brew upgrade --fetch-HEAD rgb
+```
+
 ```
 go build -o ~/.local/bin/rgb .
 ```
