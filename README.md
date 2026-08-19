@@ -113,6 +113,12 @@ rgb's own flags:
 Everything else is forwarded to rg verbatim.
 Arguments after `--` are never interpreted by rgb, so a pattern that looks like an rgb flag still works.
 
+`--color` and `-p` are the exception: rgb reads them itself rather than forwarding them.
+rgb assembles the output line by line, so rg cannot paint it and rgb has to.
+The rule is rg's own, and so is the palette: colors when stdout is a terminal, off under `NO_COLOR` or `TERM=dumb`, forced either way by `--color=always` and `--color=never`.
+Branch labels are cyan, the one component rg has no color for.
+`--colors` is forwarded but has nothing left to customize.
+
 Exit codes match rg: 0 a match was found, 1 no match, 2 an error occurred.
 
 ## How it works

@@ -179,6 +179,25 @@ func TestForwardsRgFlags(t *testing.T) {
 	wantLines(t, out, []string{"git:main:README.md", "git:main:src/app.py"})
 }
 
+// Output reaches a pipe here, so colors appear only when they are asked for.
+func TestColorFollowsTheRequest(t *testing.T) {
+	dir := fixture(t)
+
+	out, _ := runRgb(t, dir, "--refs", "refs/heads/main", "--color=always", "TODO drop")
+	wantLines(t, out, []string{
+		"\x1b[0m\x1b[36mgit:main\x1b[0m:\x1b[0m\x1b[35msrc/app.py\x1b[0m:\x1b[0m\x1b[32m2\x1b[0m:" +
+			"    # \x1b[0m\x1b[1m\x1b[31mTODO drop\x1b[0m this",
+	})
+
+	out, _ = runRgb(t, dir, "--refs", "refs/heads/main", "--color=always", "-l", "TODO drop")
+	wantLines(t, out, []string{"\x1b[0m\x1b[36mgit:main\x1b[0m:\x1b[0m\x1b[35msrc/app.py\x1b[0m"})
+
+	out, _ = runRgb(t, dir, "--refs", "refs/heads/main", "TODO drop")
+	if strings.Contains(out, "\x1b[") {
+		t.Errorf("piped output carried escapes:\n%q", out)
+	}
+}
+
 // rg skips dotfiles in a working copy, so rgb must behave the same way.
 func TestHiddenFilesNeedTheHiddenFlag(t *testing.T) {
 	dir := fixture(t)

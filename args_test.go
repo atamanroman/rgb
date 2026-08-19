@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -119,9 +121,137 @@ func TestHitFormat(t *testing.T) {
 		},
 	}
 	for _, current := range cases {
-		if got := current.from.format("main"); got != current.want {
+		if got := current.from.format("main", palette{}); got != current.want {
 			t.Errorf("%s: format = %q, want %q", current.name, got, current.want)
 		}
+	}
+}
+
+func TestHitFormatPaintsLikeRg(t *testing.T) {
+	cases := []struct {
+		name string
+		from hit
+		want string
+	}{
+		{
+			name: "match highlights the matched bytes",
+			from: hit{path: "src/app.py", line: 41, hasLine: true, text: "  # TODO drop", spans: []span{{start: 4, end: 8}}},
+			want: "\x1b[0m\x1b[36mgit:main\x1b[0m:\x1b[0m\x1b[35msrc/app.py\x1b[0m:\x1b[0m\x1b[32m41\x1b[0m:  # \x1b[0m\x1b[1m\x1b[31mTODO\x1b[0m drop",
+		},
+		{
+			name: "context lines carry no highlight",
+			from: hit{path: "src/app.py", line: 42, hasLine: true, text: "  x = 1", isContext: true},
+			want: "\x1b[0m\x1b[36mgit:main\x1b[0m:\x1b[0m\x1b[35msrc/app.py\x1b[0m-\x1b[0m\x1b[32m42\x1b[0m-  x = 1",
+		},
+		{
+			name: "-l reports a bare path",
+			from: hit{path: "src/app.py", verbatim: true},
+			want: "\x1b[0m\x1b[36mgit:main\x1b[0m:\x1b[0m\x1b[35msrc/app.py\x1b[0m",
+		},
+		{
+			// rg leaves a -c count uncoloured, and so must rgb.
+			name: "-c reports a count rg leaves plain",
+			from: hit{path: "src/app.py:3", verbatim: true},
+			want: "\x1b[0m\x1b[36mgit:main\x1b[0m:\x1b[0m\x1b[35msrc/app.py\x1b[0m:3",
+		},
+	}
+	for _, current := range cases {
+		if got := current.from.format("main", palette{enabled: true}); got != current.want {
+			t.Errorf("%s:\n got %q\nwant %q", current.name, got, current.want)
+		}
+	}
+}
+
+// An unlabelled hit is working-copy content, and rg's own shape has no branch in it.
+func TestUnlabelledHitHasNoBranchColor(t *testing.T) {
+	from := hit{path: "scratch.txt", line: 1, hasLine: true, text: "TODO", spans: []span{{start: 0, end: 4}}}
+	want := "\x1b[0m\x1b[35mscratch.txt\x1b[0m:\x1b[0m\x1b[32m1\x1b[0m:\x1b[0m\x1b[1m\x1b[31mTODO\x1b[0m"
+	if got := from.format("", palette{enabled: true}); got != want {
+		t.Errorf("format =\n %q\nwant %q", got, want)
+	}
+}
+
+// A span reaching past the trimmed line, as -U produces, must not slice out of range.
+func TestHighlightIgnoresOutOfRangeSpans(t *testing.T) {
+	colors := palette{enabled: true}
+	if got := colors.highlight("ab", []span{{start: 0, end: 99}}); got != "\x1b[0m\x1b[1m\x1b[31mab\x1b[0m" {
+		t.Errorf("overlong span: got %q", got)
+	}
+	if got := colors.highlight("ab", []span{{start: 5, end: 6}}); got != "ab" {
+		t.Errorf("span past the line: got %q", got)
+	}
+}
+
+func TestParseArgsTakesColorFlags(t *testing.T) {
+	cases := []struct {
+		argv     []string
+		wantMode string
+		wantRg   []string
+	}{
+		{argv: []string{"TODO"}, wantMode: "", wantRg: []string{"TODO"}},
+		{argv: []string{"--color=always", "TODO"}, wantMode: "always", wantRg: []string{"TODO"}},
+		{argv: []string{"--color", "never", "TODO"}, wantMode: "never", wantRg: []string{"TODO"}},
+		{argv: []string{"-p", "TODO"}, wantMode: "always", wantRg: []string{"TODO"}},
+		{argv: []string{"--color=always", "--color=never", "TODO"}, wantMode: "never", wantRg: []string{"TODO"}},
+		// Nothing after -- is rgb's to read.
+		{argv: []string{"--", "--color=always"}, wantMode: "", wantRg: []string{"--", "--color=always"}},
+	}
+	for _, current := range cases {
+		opts, err := parseArgs(current.argv)
+		if err != nil {
+			t.Fatalf("parseArgs(%q): %v", current.argv, err)
+		}
+		if opts.colorMode != current.wantMode {
+			t.Errorf("parseArgs(%q).colorMode = %q, want %q", current.argv, opts.colorMode, current.wantMode)
+		}
+		if !slices.Equal(opts.rgArgs, current.wantRg) {
+			t.Errorf("parseArgs(%q).rgArgs = %q, want %q", current.argv, opts.rgArgs, current.wantRg)
+		}
+	}
+}
+
+func TestWantsColorFollowsModeAndEnvironment(t *testing.T) {
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("TERM", "xterm")
+	pipe := func() *os.File {
+		read, write, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			read.Close()
+			write.Close()
+		})
+		return write
+	}
+
+	if wantsColor("auto", pipe()) {
+		t.Error("auto on a pipe wants no color")
+	}
+	if !wantsColor("always", pipe()) {
+		t.Error("always on a pipe still wants color")
+	}
+	if wantsColor("never", pipe()) {
+		t.Error("never wants no color")
+	}
+
+	t.Setenv("NO_COLOR", "1")
+	if wantsColor("", pipe()) {
+		t.Error("NO_COLOR wants no color")
+	}
+	if !wantsColor("always", pipe()) {
+		t.Error("always overrides NO_COLOR, as rg documents")
+	}
+}
+
+func TestReadLinesDropsRgEscapes(t *testing.T) {
+	source := bufio.NewReader(strings.NewReader("\x1b[0m\x1b[35msrc/app.py\x1b[0m:3\n"))
+	hits, err := readLines(source)
+	if err != nil {
+		t.Fatalf("readLines: %v", err)
+	}
+	if len(hits) != 1 || hits[0].path != "src/app.py:3" {
+		t.Errorf("readLines = %+v, want one hit at src/app.py:3", hits)
 	}
 }
 

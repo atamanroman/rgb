@@ -50,6 +50,10 @@ rgb flags:
 Everything rgb does not recognize is forwarded to rg verbatim. Arguments after -- are
 never interpreted by rgb.
 
+--color and -p are read by rgb rather than forwarded, since rgb assembles the output and
+so has to paint it. They mean what they mean to rg: colors when stdout is a terminal,
+off under NO_COLOR or TERM=dumb, forced by --color=always and --color=never.
+
 Examples:
   rgb 'TODO'
   rgb -i SKIP_DEPLOY ~/work
@@ -74,6 +78,7 @@ type options struct {
 	verbose     bool
 	rgBin       string
 	rgArgs      []string
+	colorMode   string
 	showHelp    bool
 	showVersion bool
 }
@@ -112,7 +117,8 @@ func run(argv []string) int {
 	}
 	cwd = resolve(cwd)
 
-	matched, err := search(opts, rgBin, cwd)
+	colors := palette{enabled: wantsColor(opts.colorMode, os.Stdout)}
+	matched, err := search(opts, rgBin, cwd, colors)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "rgb: %s\n", err)
 		return 2
@@ -130,7 +136,22 @@ type labelled struct {
 	branch string
 }
 
-func search(opts options, rgBin string, cwd string) (bool, error) {
+// wantsColor follows rg's own rule, since rgb's stdout is the one rg would have inspected.
+func wantsColor(mode string, stdout *os.File) bool {
+	switch mode {
+	case "always", "ansi":
+		return true
+	case "never":
+		return false
+	}
+	if os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
+		return false
+	}
+	info, err := stdout.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}
+
+func search(opts options, rgBin string, cwd string, colors palette) (bool, error) {
 	warn := func(message string) {
 		if opts.verbose {
 			fmt.Fprintf(os.Stderr, "rgb: %s\n", message)
@@ -230,7 +251,7 @@ func search(opts options, rgBin string, cwd string) (bool, error) {
 	out := bufio.NewWriter(os.Stdout)
 	defer out.Flush()
 	for _, line := range lines {
-		fmt.Fprintln(out, line.hit.format(line.branch))
+		fmt.Fprintln(out, line.hit.format(line.branch, colors))
 	}
 	return len(lines) > 0, nil
 }
@@ -471,6 +492,15 @@ func parseArgs(argv []string) (options, error) {
 			searchTags = true
 		case "--all":
 			searchHeads, searchRemotes, searchTags = true, true, true
+		case "--color":
+			// rgb formats the output, so it owns the decision rg would otherwise make.
+			value, err := takeValue(arg, &index)
+			if err != nil {
+				return opts, err
+			}
+			opts.colorMode = value
+		case "-p", "--pretty":
+			opts.colorMode = "always"
 		case "--keep-temp":
 			opts.keepTemp = true
 		case "--verbose":
