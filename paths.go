@@ -9,8 +9,9 @@ import (
 	"strings"
 )
 
-// Used only when rg cannot report its own flags. Numeric-valued flags are irrelevant
-// here, since a number is never mistaken for an absolute path.
+// Used only when rg cannot report its own flags.
+// Numeric-valued flags are irrelevant here, since a number is never mistaken for an
+// absolute path.
 var fallbackValueFlags = []string{
 	"-e", "--regexp",
 	"-f", "--file",
@@ -22,8 +23,9 @@ var fallbackValueFlags = []string{
 	"--colors", "--sort", "--sortr", "--engine",
 }
 
-// valueFlags asks rg which flags consume a following argument. Deriving this from the
-// installed rg beats hardcoding a table that silently drifts as rg gains flags.
+// valueFlags asks rg which flags consume a following argument.
+// Deriving this from the installed rg beats hardcoding a table that silently drifts as rg
+// gains flags.
 func valueFlags(rgBin string) map[string]struct{} {
 	flags := make(map[string]struct{})
 
@@ -189,8 +191,9 @@ func (l layout) rebase(args []string, cwd, base string) ([]string, error) {
 	return rebased, nil
 }
 
-// Flags that shape output rather than traversal. Listing files does not accept them,
-// and several refuse to run without a pattern, which the file list pass drops.
+// Flags that shape output rather than traversal.
+// Listing files does not accept them, and several refuse to run without a pattern, which
+// the file list pass drops.
 var outputOnlyFlags = map[string]struct{}{
 	"-l": {}, "--files-with-matches": {}, "--files-without-match": {},
 	"-c": {}, "--count": {}, "--count-matches": {},
@@ -200,8 +203,9 @@ var outputOnlyFlags = map[string]struct{}{
 }
 
 // fileListArgs turns the arguments into an rg invocation that only lists the files rg
-// would search. Asking rg directly is the sole reliable way to know which files the
-// worktree pass covered, since that depends on ignore rules, globs and type filters.
+// would search.
+// Asking rg directly is the sole reliable way to know which files the worktree pass
+// covered, since that depends on ignore rules, globs and type filters.
 func (l layout) fileListArgs(args []string) []string {
 	listed := []string{"--files"}
 	skipValue := false
@@ -248,8 +252,9 @@ func commonBase(paths []string) string {
 }
 
 // resolve follows symlinks so that paths from git, from the walk and from the shell can
-// be compared. On macOS /tmp and /var are symlinks, so without this the same directory
-// has two names and nothing lines up.
+// be compared.
+// On macOS /tmp and /var are symlinks, so without this the same directory has two names and
+// nothing lines up.
 func resolve(path string) string {
 	if resolved, err := filepath.EvalSymlinks(path); err == nil {
 		return resolved

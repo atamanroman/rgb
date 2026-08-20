@@ -34,8 +34,7 @@ type hit struct {
 }
 
 type treeResult struct {
-	hits    []hit
-	matched bool
+	hits []hit
 	// note carries an rg complaint that is only meaningful if every tree reports it,
 	// such as a glob or path that exists on some branches but not others.
 	note string
@@ -120,7 +119,6 @@ func searchTree(rgBin, dir string, args []string) (treeResult, error) {
 	if parseErr != nil {
 		return treeResult{}, fmt.Errorf("cannot read rg output: %w", parseErr)
 	}
-	result.matched = code == 0
 
 	sort.SliceStable(result.hits, func(i, j int) bool {
 		if result.hits[i].path != result.hits[j].path {
@@ -254,8 +252,8 @@ func (p palette) highlight(text string, spans []span) string {
 	return out.String()
 }
 
-// paintRgLine colors a line rg formatted itself. Only the leading path is colored, since
-// a -c count is plain in rg's own output.
+// paintRgLine colors a line rg formatted itself.
+// Only the leading path is colored, since a -c count is plain in rg's own output.
 func (p palette) paintRgLine(line string) string {
 	if cut := strings.LastIndexByte(line, ':'); cut >= 0 && isNumber(line[cut+1:]) {
 		return p.paint(pathStyle, line[:cut]) + line[cut:]

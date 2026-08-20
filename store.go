@@ -66,9 +66,9 @@ func (s *store) blobPath(oid string) string {
 	return filepath.Join(s.blobs, oid[:2], oid)
 }
 
-// extractAll writes every distinct blob exactly once. Sharing one cat-file process for
-// the whole run costs far less than a fork per blob, and every tree that references a
-// blob later hardlinks to this single copy.
+// extractAll writes every distinct blob exactly once.
+// Sharing one cat-file process for the whole run costs far less than a fork per blob, and
+// every tree that references a blob later hardlinks to this single copy.
 func (s *store) extractAll(searchPlan *plan) error {
 	for _, current := range searchPlan.packs {
 		for _, entry := range current.files {

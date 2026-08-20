@@ -22,10 +22,6 @@ type blobEntry struct {
 	path string
 }
 
-func gitOutput(args ...string) ([]byte, error) {
-	return gitOutputIn("", args...)
-}
-
 func gitOutputIn(dir string, args ...string) ([]byte, error) {
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir

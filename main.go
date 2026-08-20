@@ -410,19 +410,6 @@ func listSearchedFiles(rgBin, cwd string, args []string, canonical *pathCanon) (
 	return files, nil
 }
 
-// sharedNote reports an rg complaint only when every pack hit it, which separates a
-// mistyped glob from a filter that simply does not apply to some branches.
-func sharedNote(results []treeResult) string {
-	noted := ""
-	for _, result := range results {
-		if result.note == "" {
-			return ""
-		}
-		noted = result.note
-	}
-	return noted
-}
-
 // searchPacks materializes and searches each pack in one worker, so linking a pack
 // overlaps with searching the packs already built.
 func searchPacks(rgBin string, opts options, blobStore *store, packs []pack, packArgs []string) ([]treeResult, error) {

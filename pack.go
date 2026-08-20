@@ -6,8 +6,8 @@ import (
 )
 
 // fileKey identifies one version of one file: where it came from, which blob it is, and
-// where it sits in the mirrored layout rg walks. Two branches sharing a key give rg
-// identical results, so a key is searched at most once.
+// where it sits in the mirrored layout rg walks.
+// Two branches sharing a key give rg identical results, so a key is searched at most once.
 type fileKey struct {
 	packPath string
 	repoRoot string
@@ -83,8 +83,9 @@ func (p *pack) add(key fileKey) {
 	p.files = append(p.files, key)
 }
 
-// ownerOf maps a line of rg output back to the file it came from. Line-oriented modes
-// such as -c append their own suffix, so the longest matching path prefix wins.
+// ownerOf maps a line of rg output back to the file it came from.
+// Line-oriented modes such as -c append their own suffix, so the longest matching path
+// prefix wins.
 func (p *pack) ownerOf(reported string) (fileKey, bool) {
 	// rg prefixes results with ./ when it is given . as the path to search.
 	reported = strings.TrimPrefix(reported, "./")
