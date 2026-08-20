@@ -86,45 +86,63 @@ type layout struct {
 	pathIndexes  []int
 }
 
+// shortFlags reads a run-together argument such as -it the way rg does: every letter is a
+// flag of its own until one takes a value, which swallows the rest of the cluster or, when
+// it is the last letter, the argument that follows.
+func shortFlags(arg string, takesValue map[string]struct{}) (flags []string, consumesNext bool) {
+	for index := 1; index < len(arg); index++ {
+		flag := "-" + string(arg[index])
+		flags = append(flags, flag)
+		if _, needsValue := takesValue[flag]; needsValue {
+			return flags, index == len(arg)-1
+		}
+	}
+	return flags, false
+}
+
+func isShortCluster(arg string) bool {
+	return strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && arg != "-"
+}
+
+func suppliesPattern(flag string) bool {
+	return flag == "-e" || flag == "--regexp" || flag == "-f" || flag == "--file"
+}
+
 func classify(args []string, takesValue map[string]struct{}) layout {
 	found := layout{patternIndex: -1}
-
+	var positionals []int
 	patternCameFromFlag := false
-	for _, arg := range args {
-		name, _, _ := strings.Cut(arg, "=")
-		if name == "-e" || name == "--regexp" || name == "-f" || name == "--file" {
-			patternCameFromFlag = true
-			break
-		}
-	}
 
-	expectValue := false
-	flagsEnded := false
+	expectValue, flagsEnded := false, false
 	for index, arg := range args {
-		if expectValue {
+		switch {
+		case expectValue:
 			expectValue = false
-			continue
-		}
-		if !flagsEnded {
-			if arg == "--" {
-				flagsEnded = true
-				continue
+		case flagsEnded:
+			positionals = append(positionals, index)
+		case arg == "--":
+			flagsEnded = true
+		case isShortCluster(arg):
+			flags, consumesNext := shortFlags(arg, takesValue)
+			expectValue = consumesNext
+			patternCameFromFlag = patternCameFromFlag || slices.ContainsFunc(flags, suppliesPattern)
+		case strings.HasPrefix(arg, "--"):
+			name, _, inline := strings.Cut(arg, "=")
+			patternCameFromFlag = patternCameFromFlag || suppliesPattern(name)
+			if _, needsValue := takesValue[name]; needsValue && !inline {
+				expectValue = true
 			}
-			if strings.HasPrefix(arg, "-") && arg != "-" {
-				name, _, inline := strings.Cut(arg, "=")
-				if _, needsValue := takesValue[name]; needsValue && !inline {
-					expectValue = true
-				}
-				continue
-			}
+		default:
+			// A lone "-" reaches here, which is rg's name for stdin rather than a flag.
+			positionals = append(positionals, index)
 		}
-
-		if !patternCameFromFlag && found.patternIndex < 0 {
-			found.patternIndex = index
-			continue
-		}
-		found.pathIndexes = append(found.pathIndexes, index)
 	}
+
+	if !patternCameFromFlag && len(positionals) > 0 {
+		found.patternIndex = positionals[0]
+		positionals = positionals[1:]
+	}
+	found.pathIndexes = positionals
 	return found
 }
 

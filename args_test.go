@@ -295,7 +295,7 @@ func TestValueFlagsComeFromRg(t *testing.T) {
 
 func TestClassifySeparatesPatternFromPaths(t *testing.T) {
 	takesValue := map[string]struct{}{
-		"-e": {}, "-f": {}, "-g": {}, "-A": {}, "--ignore-file": {},
+		"-e": {}, "-f": {}, "-g": {}, "-A": {}, "-t": {}, "--ignore-file": {},
 	}
 
 	cases := []struct {
@@ -333,6 +333,30 @@ func TestClassifySeparatesPatternFromPaths(t *testing.T) {
 			argv:         []string{"--", "-weird", "src"},
 			wantPattern:  1,
 			wantPathArgs: []string{"src"},
+		},
+		{
+			name:         "a clustered flag ending in one that takes a value swallows it",
+			argv:         []string{"-it", "txt", "TODO", "src"},
+			wantPattern:  2,
+			wantPathArgs: []string{"src"},
+		},
+		{
+			name:         "a clustered value sits inside the cluster",
+			argv:         []string{"-ttxt", "TODO", "src"},
+			wantPattern:  1,
+			wantPathArgs: []string{"src"},
+		},
+		{
+			name:         "a clustered -e supplies the pattern",
+			argv:         []string{"-ie", "TODO", "src"},
+			wantPattern:  -1,
+			wantPathArgs: []string{"src"},
+		},
+		{
+			name:         "a lone dash is stdin, not a flag",
+			argv:         []string{"TODO", "-"},
+			wantPattern:  0,
+			wantPathArgs: []string{"-"},
 		},
 	}
 

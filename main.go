@@ -348,7 +348,11 @@ func branchLines(opts options, rgBin string, warn func(string), searchPlan *plan
 		for _, found := range result.hits {
 			owner, known := searchPlan.packs[index].ownerOf(found.path)
 			if !known {
-				return nil, fmt.Errorf("rg reported %q, which is not part of the searched content", found.path)
+				// Output modes that reshape rg's own lines, --null and --no-filename among
+				// them, leave nothing to map back to a file.
+				// Dropping the line beats abandoning the results that did map.
+				warn(fmt.Sprintf("cannot place %q in the searched content", found.path))
+				continue
 			}
 			shown := found
 			shown.path = display(filepath.Join(base, found.path), cwd)
@@ -525,6 +529,11 @@ func parseArgs(argv []string) (options, error) {
 			value, err := takeValue(arg, &index)
 			if err != nil {
 				return opts, err
+			}
+			switch value {
+			case "never", "auto", "always", "ansi":
+			default:
+				return opts, fmt.Errorf("error parsing flag --color: choice '%s' is unrecognized", value)
 			}
 			opts.colorMode = value
 		case "-p", "--pretty":

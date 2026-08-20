@@ -194,6 +194,17 @@ func TestForwardsRgFlags(t *testing.T) {
 	wantLines(t, out, []string{"git:main:README.md:1", "git:main:src/app.py:1"})
 }
 
+// A run-together short flag such as -it hands its value to the last letter, so the argument
+// after it is neither the pattern nor a path.
+func TestClusteredShortFlagTakesItsValue(t *testing.T) {
+	dir := fixture(t)
+	out, code := runRgb(t, dir, "--refs", "refs/heads/main", "-it", "py", "todo drop")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0\n%s", code, out)
+	}
+	wantLines(t, out, []string{"git:main:src/app.py:2:    # TODO drop this"})
+}
+
 // Output reaches a pipe here, so colors appear only when they are asked for.
 func TestColorFollowsTheRequest(t *testing.T) {
 	dir := fixture(t)
@@ -251,6 +262,10 @@ func TestExitCodes(t *testing.T) {
 	}
 	if _, code := runRgb(t, dir, "--not-an-rg-flag", "x"); code != 2 {
 		t.Errorf("bad flag: exit = %d, want 2", code)
+	}
+	// rg rejects a --color value it does not know, so a typo cannot quietly mean auto.
+	if _, code := runRgb(t, dir, "--color=alwasy", "TODO"); code != 2 {
+		t.Errorf("bad --color value: exit = %d, want 2", code)
 	}
 	// Outside a repository rgb still behaves like rg rather than refusing.
 	plain := t.TempDir()
