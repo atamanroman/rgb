@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -530,6 +531,39 @@ func TestNestedRepositoryIsSearched(t *testing.T) {
 		"git:main:tracked.txt:1:TODO in outer",
 		"git:main:vendor/inner/tracked.txt:1:TODO in inner",
 	})
+}
+
+// An interrupt closes the store from the signal handler while extraction is still opening
+// readers, so the two must not reach the same map at once.
+func TestStoreOpensAndClosesReadersConcurrently(t *testing.T) {
+	dir := t.TempDir()
+	makeRepo(t, dir, "solo")
+	root := resolve(dir)
+
+	blobStore, err := newStore(func(string) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blobStore.close(false)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			if _, err := blobStore.readerFor(root); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 50 {
+			blobStore.close(true)
+		}
+	}()
+	wg.Wait()
 }
 
 // makeRepo builds a small repository with one tracked file and a second branch.

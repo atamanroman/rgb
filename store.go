@@ -12,9 +12,12 @@ import (
 // store materializes git trees on disk so the real rg binary can walk them.
 // Every blob is written once and hardlinked into each tree that references it.
 type store struct {
-	root      string
-	blobs     string
-	trees     string
+	root  string
+	blobs string
+	trees string
+	// readersMu guards readers alone, which extraction adds to while the signal handler may
+	// be closing them all on the way out.
+	readersMu sync.Mutex
 	readers   map[string]*blobReader
 	extracted map[string]struct{}
 	warnMu    sync.Mutex
@@ -46,6 +49,8 @@ func newStore(warn func(string)) (*store, error) {
 // readerFor keeps one cat-file process per repository, which beats a fork per blob when
 // hundreds of repositories are in play.
 func (s *store) readerFor(repoRoot string) (*blobReader, error) {
+	s.readersMu.Lock()
+	defer s.readersMu.Unlock()
 	if reader, done := s.readers[repoRoot]; done {
 		return reader, nil
 	}
@@ -136,7 +141,12 @@ func (s *store) reportOnce(message string) {
 }
 
 func (s *store) close(keep bool) string {
-	for _, reader := range s.readers {
+	s.readersMu.Lock()
+	readers := s.readers
+	s.readers = make(map[string]*blobReader)
+	s.readersMu.Unlock()
+
+	for _, reader := range readers {
 		reader.close()
 	}
 	if keep {
