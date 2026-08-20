@@ -13,14 +13,20 @@ type repository struct {
 	root     string
 	branches []branch
 	// oidOnDisk maps a repo-relative path to the blob the working copy holds, but only
-	// for tracked files that are unmodified. Their bytes are already on disk, so rg
-	// finds them in the worktree pass and they never need materializing.
+	// for tracked files that are unmodified.
+	// Their bytes are already on disk, so rg finds them in the worktree pass and they
+	// never need materializing.
 	oidOnDisk map[string]string
 	// labels records which branches hold the on-disk version of a path, so a worktree
 	// hit can be reported per branch without searching the same bytes again.
-	labels  map[string][]string
-	trees   map[string][]blobEntry
-	treeErr error
+	labels map[string][]string
+	// repeated holds the paths whose on-disk bytes are materialized anyway, because rg did
+	// not walk them where they live.
+	// The branch pass reports that content with its labels, so the worktree pass must not
+	// repeat it unlabelled and claim it is uncommitted.
+	repeated map[string]struct{}
+	trees    map[string][]blobEntry
+	treeErr  error
 }
 
 // entriesFor lists a tree once per repository, since branches commonly share one.
@@ -44,6 +50,17 @@ func (r *repository) labelOnDisk(path, branchName string) {
 // at that path, which is empty for untracked or modified files.
 func (r *repository) branchesOnDisk(path string) []string {
 	return r.labels[path]
+}
+
+func (r *repository) markRepeated(path string) {
+	r.repeated[path] = struct{}{}
+}
+
+// reportedFromGit reports whether the branch pass already covers the bytes on disk at this
+// path, which makes an unlabelled worktree line a duplicate rather than an uncommitted hit.
+func (r *repository) reportedFromGit(path string) bool {
+	_, found := r.repeated[path]
+	return found
 }
 
 // discoverRepositories walks the search paths looking for repositories, so rgb works
@@ -206,6 +223,7 @@ func describe(root string, refPatterns []string) (*repository, error) {
 		branches:  branches,
 		oidOnDisk: onDisk,
 		labels:    make(map[string][]string),
+		repeated:  make(map[string]struct{}),
 		trees:     make(map[string][]blobEntry),
 	}, nil
 }

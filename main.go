@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -182,7 +183,8 @@ func search(opts options, rgBin string, cwd string, colors palette) (bool, error
 	phase("worktree search")
 	// Losing the file list only costs speed, since anything unaccounted for is then
 	// materialized from git instead of trusted on disk.
-	searched, err := listSearchedFiles(rgBin, cwd, shape.fileListArgs(opts.rgArgs))
+	canonical := newPathCanon()
+	searched, err := listSearchedFiles(rgBin, cwd, shape.fileListArgs(opts.rgArgs), canonical)
 	if err != nil {
 		warn(fmt.Sprintf("cannot list searched files, materializing everything: %s", err))
 		searched = nil
@@ -197,7 +199,9 @@ func search(opts options, rgBin string, cwd string, colors palette) (bool, error
 	repos := describeAll(roots, opts.refPatterns, opts.jobs, report)
 	phase("describe repositories")
 
-	base := commonBase(absolute)
+	// The base has to contain the repositories as well as the requested paths, since
+	// searching a subdirectory still materializes content addressed from the repository root.
+	base := commonBase(slices.Concat(absolute, roots))
 	// One Rel per repository rather than per file; with a hundred thousand files the
 	// difference is seconds.
 	prefixes := make(map[string]string, len(repos))
@@ -219,6 +223,8 @@ func search(opts options, rgBin string, cwd string, colors palette) (bool, error
 		if repo.oidOnDisk[repoRelative] != oid {
 			return false
 		}
+		// searched is keyed on symlink-free paths, and so is repo.root, or the two disagree
+		// wherever the search path crossed a symlink such as /tmp on macOS.
 		_, covered := searched[repo.root+string(filepath.Separator)+repoRelative]
 		return covered
 	}
@@ -236,7 +242,7 @@ func search(opts options, rgBin string, cwd string, colors palette) (bool, error
 		return false, err
 	}
 	phase("branch search")
-	lines = append(lines, worktreeLines(worktree, repos, cwd)...)
+	lines = append(lines, worktreeLines(worktree, repos, cwd, canonical)...)
 
 	sort.SliceStable(lines, func(i, j int) bool {
 		if lines[i].hit.path != lines[j].hit.path {
@@ -256,22 +262,27 @@ func search(opts options, rgBin string, cwd string, colors palette) (bool, error
 	return len(lines) > 0, nil
 }
 
-// worktreeLines labels the hits rg found on disk. Content that is committed and unmodified
-// is reported under each branch holding it, so only genuinely uncommitted bytes stay
-// unlabelled.
-func worktreeLines(worktree treeResult, repos []*repository, cwd string) []labelled {
+// worktreeLines labels the hits rg found on disk.
+// Content that is committed and unmodified is reported under each branch holding it, so
+// only genuinely uncommitted bytes stay unlabelled.
+func worktreeLines(worktree treeResult, repos []*repository, cwd string, canonical *pathCanon) []labelled {
 	var lines []labelled
 	for _, found := range worktree.hits {
-		absolute := found.path
+		absolute := fileOf(found)
 		if !filepath.IsAbs(absolute) {
 			absolute = filepath.Join(cwd, absolute)
 		}
+		absolute = canonical.of(absolute)
 
 		branches := []string{""}
 		if repo := enclosing(repos, absolute); repo != nil {
 			if relative, err := filepath.Rel(repo.root, absolute); err == nil {
-				if onBranches := repo.branchesOnDisk(relative); len(onBranches) > 0 {
+				onBranches := repo.branchesOnDisk(relative)
+				switch {
+				case len(onBranches) > 0:
 					branches = onBranches
+				case repo.reportedFromGit(relative):
+					continue
 				}
 			}
 		}
@@ -280,6 +291,19 @@ func worktreeLines(worktree treeResult, repos []*repository, cwd string) []label
 		}
 	}
 	return lines
+}
+
+// fileOf is the path a hit belongs to.
+// The line-oriented modes rg formats itself, -c above all, append a count that is not part
+// of the path and would defeat every lookup keyed on one.
+func fileOf(found hit) string {
+	if !found.verbatim {
+		return found.path
+	}
+	if cut := strings.LastIndexByte(found.path, ':'); cut > 0 && isNumber(found.path[cut+1:]) {
+		return found.path[:cut]
+	}
+	return found.path
 }
 
 // branchLines searches the content no working copy holds and labels it per branch.
@@ -339,8 +363,11 @@ func branchLines(opts options, rgBin string, warn func(string), searchPlan *plan
 // display renders a path the way rg would have, relative when it sits under the working
 // directory and absolute otherwise.
 func display(absolute, cwd string) string {
+	if !within(cwd, absolute) {
+		return absolute
+	}
 	relative, err := filepath.Rel(cwd, absolute)
-	if err != nil || strings.HasPrefix(relative, "..") {
+	if err != nil {
 		return absolute
 	}
 	return relative
@@ -360,9 +387,10 @@ func enclosing(repos []*repository, path string) *repository {
 }
 
 // listSearchedFiles asks rg which files it walks, since only rg knows how its ignore
-// rules, globs and type filters combine. Anything it did not walk must be materialized
-// from git even when the working copy holds identical bytes.
-func listSearchedFiles(rgBin, cwd string, args []string) (map[string]struct{}, error) {
+// rules, globs and type filters combine.
+// Anything it did not walk must be materialized from git even when the working copy holds
+// identical bytes.
+func listSearchedFiles(rgBin, cwd string, args []string, canonical *pathCanon) (map[string]struct{}, error) {
 	result, err := searchTree(rgBin, cwd, args)
 	if err != nil {
 		return nil, err
@@ -373,7 +401,7 @@ func listSearchedFiles(rgBin, cwd string, args []string) (map[string]struct{}, e
 		if !filepath.IsAbs(path) {
 			path = filepath.Join(cwd, path)
 		}
-		files[path] = struct{}{}
+		files[canonical.of(path)] = struct{}{}
 	}
 	return files, nil
 }

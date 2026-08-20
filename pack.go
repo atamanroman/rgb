@@ -27,9 +27,9 @@ type plan struct {
 	files       int
 }
 
-// buildPlan collects every file version that is not already readable on disk. Content the
-// working copy holds unmodified is found by the worktree pass instead, which is what keeps
-// scanning hundreds of clean repositories close to the cost of plain rg.
+// buildPlan collects every file version that is not already readable on disk.
+// Content the working copy holds unmodified is found by the worktree pass instead, which is
+// what keeps scanning hundreds of clean repositories close to the cost of plain rg.
 func buildPlan(repos []*repository, packPathOf func(*repository, string) string, onDisk func(*repository, string, string) bool) *plan {
 	built := &plan{branchesFor: make(map[fileKey][]string)}
 
@@ -45,6 +45,11 @@ func buildPlan(repos []*repository, packPathOf func(*repository, string) string,
 					// Already searched in the worktree pass; only the label is missing.
 					repo.labelOnDisk(entry.path, current.name)
 					continue
+				}
+				if repo.oidOnDisk[entry.path] == entry.oid {
+					// The working copy holds these bytes but rg did not walk them, so this
+					// pass reports them and the worktree pass must stay quiet about it.
+					repo.markRepeated(entry.path)
 				}
 				built.branchesFor[key] = append(built.branchesFor[key], current.name)
 			}

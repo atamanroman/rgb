@@ -188,6 +188,10 @@ func TestForwardsRgFlags(t *testing.T) {
 
 	out, _ = runRgb(t, dir, "--refs", "refs/heads/main", "-l", "TODO")
 	wantLines(t, out, []string{"git:main:README.md", "git:main:src/app.py"})
+
+	// The count rg appends is not part of the path, and must not defeat the branch label.
+	out, _ = runRgb(t, dir, "--refs", "refs/heads/main", "-c", "TODO")
+	wantLines(t, out, []string{"git:main:README.md:1", "git:main:src/app.py:1"})
 }
 
 // Output reaches a pipe here, so colors appear only when they are asked for.
@@ -392,6 +396,33 @@ func TestPatternFileArgumentIsNotRewritten(t *testing.T) {
 	wantLines(t, out, []string{"git:main:src/app.py:2:    # TODO drop this"})
 }
 
+// A path argument naming a subdirectory must still reach the versions only a branch holds,
+// which are addressed from the repository root rather than from that subdirectory.
+func TestSubdirectoryPathSearchesBranchContent(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "src/app.txt", "TODO on every branch\n")
+	runGit(t, dir, "init", "-q", "-b", "main", ".")
+	runGit(t, dir, "config", "user.email", "test@example.com")
+	runGit(t, dir, "config", "user.name", "test")
+	runGit(t, dir, "add", "-A")
+	runGit(t, dir, "commit", "-qm", "one")
+	runGit(t, dir, "switch", "-qc", "other")
+	writeFile(t, dir, "src/gone.txt", "TODO only on other\n")
+	runGit(t, dir, "add", "-A")
+	runGit(t, dir, "commit", "-qm", "two")
+	runGit(t, dir, "switch", "-q", "main")
+
+	out, code := runRgb(t, dir, "TODO", "src")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0\n%s", code, out)
+	}
+	wantLines(t, out, []string{
+		"git:main:src/app.txt:1:TODO on every branch",
+		"git:other:src/app.txt:1:TODO on every branch",
+		"git:other:src/gone.txt:1:TODO only on other",
+	})
+}
+
 // A missing path is looked up in the repository holding it, since a file can live on a
 // branch alone.
 // It must not turn into a walk of whatever ancestor does happen to exist.
@@ -430,6 +461,25 @@ func TestBrokenRepositoryDoesNotStopTheSearch(t *testing.T) {
 	if !strings.Contains(stderr, filepath.Join(workspace, "broken")) {
 		t.Errorf("the unreadable repository went unreported:\n%s", stderr)
 	}
+}
+
+// Reaching a repository through a symlink must not make its committed files look like two
+// files, one of them uncommitted.
+func TestSymlinkedPathReportsEachHitOnce(t *testing.T) {
+	real := t.TempDir()
+	makeRepo(t, filepath.Join(real, "repo"), "solo")
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+
+	out, code := runRgb(t, real, "--refs", "refs/heads/main", "TODO", filepath.Join(link, "repo"))
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0\n%s", code, out)
+	}
+	wantLines(t, out, []string{
+		"git:main:" + filepath.Join(link, "repo", "tracked.txt") + ":1:TODO in solo",
+	})
 }
 
 // A linked worktree holds a .git file rather than a directory, and is a repository all the

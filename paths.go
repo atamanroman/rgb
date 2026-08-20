@@ -245,10 +245,35 @@ func resolve(path string) string {
 	return filepath.Join(resolve(parent), filepath.Base(path))
 }
 
+// within reports whether path sits under base.
+// Only a leading ".." component means it does not, so a directory named "..cache" has to
+// stay inside.
 func within(base, path string) bool {
 	relative, err := filepath.Rel(base, path)
 	if err != nil {
 		return false
 	}
-	return relative == "." || !strings.HasPrefix(relative, "..")
+	return relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
+}
+
+// pathCanon turns the paths rg reports into their symlink-free form, memoized per
+// directory.
+// Resolving each of a hundred thousand files on its own would cost more than the search
+// that found them.
+type pathCanon struct {
+	dirs map[string]string
+}
+
+func newPathCanon() *pathCanon {
+	return &pathCanon{dirs: make(map[string]string)}
+}
+
+func (c *pathCanon) of(path string) string {
+	dir := filepath.Dir(path)
+	resolved, known := c.dirs[dir]
+	if !known {
+		resolved = resolve(dir)
+		c.dirs[dir] = resolved
+	}
+	return filepath.Join(resolved, filepath.Base(path))
 }

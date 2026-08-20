@@ -422,3 +422,24 @@ func TestFilteredEverythingOut(t *testing.T) {
 		t.Error("a real rg error must stay fatal")
 	}
 }
+
+// A directory whose name merely begins with two dots is still inside the base, which only a
+// leading ".." component leaves.
+func TestWithinReadsPathComponentsNotPrefixes(t *testing.T) {
+	cases := []struct {
+		base, path string
+		want       bool
+	}{
+		{"/a/b", "/a/b", true},
+		{"/a/b", "/a/b/src/main.go", true},
+		{"/a/b", "/a/b/..cache/main.go", true},
+		{"/a/b", "/a/b/..", false},
+		{"/a/b", "/a", false},
+		{"/a/b", "/a/bc", false},
+	}
+	for _, current := range cases {
+		if got := within(current.base, current.path); got != current.want {
+			t.Errorf("within(%q, %q) = %v, want %v", current.base, current.path, got, current.want)
+		}
+	}
+}
