@@ -35,23 +35,8 @@ func fixture(t *testing.T) string {
 	}
 
 	dir := t.TempDir()
-	write := func(path, content string) {
-		full := filepath.Join(dir, path)
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	git := func(args ...string) {
-		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = dir
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
-		}
-	}
+	write := func(path, content string) { writeFile(t, dir, path, content) }
+	git := func(args ...string) { runGit(t, dir, args...) }
 
 	git("init", "-q", "-b", "main", ".")
 	git("config", "user.email", "test@example.com")
@@ -83,6 +68,12 @@ func fixture(t *testing.T) string {
 
 func runRgb(t *testing.T, dir string, args ...string) (string, int) {
 	t.Helper()
+	stdout, _, code := runRgbVerbose(t, dir, args...)
+	return stdout, code
+}
+
+func runRgbVerbose(t *testing.T, dir string, args ...string) (string, string, int) {
+	t.Helper()
 	cmd := exec.Command(rgbBinary, args...)
 	cmd.Dir = dir
 	var stderr strings.Builder
@@ -92,7 +83,27 @@ func runRgb(t *testing.T, dir string, args ...string) (string, int) {
 	if code < 0 {
 		t.Fatalf("running rgb: %v\n%s", err, stderr.String())
 	}
-	return string(stdout), code
+	return string(stdout), stderr.String(), code
+}
+
+func runGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
+	}
+}
+
+func writeFile(t *testing.T, dir, path, content string) {
+	t.Helper()
+	full := filepath.Join(dir, path)
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func wantLines(t *testing.T, got string, want []string) {
@@ -284,19 +295,11 @@ func TestOutputIsDeterministic(t *testing.T) {
 // file is by definition tracked.
 func TestSearchesTrackedButIgnoredFile(t *testing.T) {
 	dir := fixture(t)
-	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("secrets.txt\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "secrets.txt"), []byte("TODO rotate key\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	for _, args := range [][]string{{"add", "-A"}, {"add", "-f", "secrets.txt"}, {"commit", "-qm", "ignored"}} {
-		cmd := exec.Command("git", args...)
-		cmd.Dir = dir
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
-		}
-	}
+	writeFile(t, dir, ".gitignore", "secrets.txt\n")
+	writeFile(t, dir, "secrets.txt", "TODO rotate key\n")
+	runGit(t, dir, "add", "-A")
+	runGit(t, dir, "add", "-f", "secrets.txt")
+	runGit(t, dir, "commit", "-qm", "ignored")
 
 	out, _ := runRgb(t, dir, "--refs", "refs/heads/main", "rotate key")
 	wantLines(t, out, []string{"git:main:secrets.txt:1:TODO rotate key"})
@@ -389,23 +392,89 @@ func TestPatternFileArgumentIsNotRewritten(t *testing.T) {
 	wantLines(t, out, []string{"git:main:src/app.py:2:    # TODO drop this"})
 }
 
+// A missing path is looked up in the repository holding it, since a file can live on a
+// branch alone.
+// It must not turn into a walk of whatever ancestor does happen to exist.
+func TestMissingPathIsNotEscalatedToItsAncestor(t *testing.T) {
+	workspace := t.TempDir()
+	makeRepo(t, filepath.Join(workspace, "alpha"), "alpha")
+
+	out, stderr, code := runRgbVerbose(t, workspace, "--verbose", "TODO",
+		filepath.Join(workspace, "nowhere", "deep"))
+	if code != 1 {
+		t.Fatalf("exit = %d, want 1\n%s", code, out)
+	}
+	if !strings.Contains(stderr, "discover 0 repositories") {
+		t.Errorf("the ancestor was walked for repositories:\n%s", stderr)
+	}
+}
+
+// One repository git cannot read must cost that repository, not the whole search.
+func TestBrokenRepositoryDoesNotStopTheSearch(t *testing.T) {
+	workspace := t.TempDir()
+	makeRepo(t, filepath.Join(workspace, "good"), "good")
+	if err := os.MkdirAll(filepath.Join(workspace, "broken", ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, workspace, "broken/notes.txt", "TODO in broken\n")
+
+	out, stderr, code := runRgbVerbose(t, workspace, "TODO")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0\n%s", code, out)
+	}
+	wantLines(t, out, []string{
+		"broken/notes.txt:1:TODO in broken",
+		"git:main:good/tracked.txt:1:TODO in good",
+		"git:side:good/tracked.txt:1:TODO in good",
+	})
+	if !strings.Contains(stderr, filepath.Join(workspace, "broken")) {
+		t.Errorf("the unreadable repository went unreported:\n%s", stderr)
+	}
+}
+
+// A linked worktree holds a .git file rather than a directory, and is a repository all the
+// same.
+func TestLinkedWorktreeIsSearched(t *testing.T) {
+	dir := t.TempDir()
+	makeRepo(t, dir, "solo")
+	linked := filepath.Join(t.TempDir(), "wt")
+	runGit(t, dir, "worktree", "add", "-q", linked, "side")
+
+	out, code := runRgb(t, linked, "TODO")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0\n%s", code, out)
+	}
+	wantLines(t, out, []string{
+		"git:main:tracked.txt:1:TODO in solo",
+		"git:side:tracked.txt:1:TODO in solo",
+	})
+}
+
+// The walk skips a .git directory, not the tree around it, so a repository checked out
+// inside another is searched in its own right.
+func TestNestedRepositoryIsSearched(t *testing.T) {
+	outer := t.TempDir()
+	makeRepo(t, outer, "outer")
+	makeRepo(t, filepath.Join(outer, "vendor", "inner"), "inner")
+
+	out, code := runRgb(t, outer, "--refs", "refs/heads/main", "TODO")
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0\n%s", code, out)
+	}
+	wantLines(t, out, []string{
+		"git:main:tracked.txt:1:TODO in outer",
+		"git:main:vendor/inner/tracked.txt:1:TODO in inner",
+	})
+}
+
 // makeRepo builds a small repository with one tracked file and a second branch.
 func makeRepo(t *testing.T, dir, label string) {
 	t.Helper()
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	git := func(args ...string) {
-		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = dir
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
-		}
-	}
-	if err := os.WriteFile(filepath.Join(dir, "tracked.txt"), []byte("TODO in "+label+"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	git := func(args ...string) { runGit(t, dir, args...) }
+	writeFile(t, dir, "tracked.txt", "TODO in "+label+"\n")
 	git("init", "-q", "-b", "main", ".")
 	git("config", "user.email", "test@example.com")
 	git("config", "user.name", "test")

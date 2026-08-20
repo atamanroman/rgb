@@ -152,9 +152,12 @@ func wantsColor(mode string, stdout *os.File) bool {
 }
 
 func search(opts options, rgBin string, cwd string, colors palette) (bool, error) {
+	report := func(message string) {
+		fmt.Fprintf(os.Stderr, "rgb: %s\n", message)
+	}
 	warn := func(message string) {
 		if opts.verbose {
-			fmt.Fprintf(os.Stderr, "rgb: %s\n", message)
+			report(message)
 		}
 	}
 	phase := timer(opts.verbose)
@@ -191,10 +194,7 @@ func search(opts options, rgBin string, cwd string, colors palette) (bool, error
 		return false, err
 	}
 	phase(fmt.Sprintf("discover %d repositories", len(roots)))
-	repos, err := describeAll(roots, opts.refPatterns, opts.jobs)
-	if err != nil {
-		return false, err
-	}
+	repos := describeAll(roots, opts.refPatterns, opts.jobs, report)
 	phase("describe repositories")
 
 	base := commonBase(absolute)
@@ -227,7 +227,7 @@ func search(opts options, rgBin string, cwd string, colors palette) (bool, error
 	phase("plan")
 	for _, repo := range repos {
 		if repo.treeErr != nil {
-			return false, repo.treeErr
+			report(fmt.Sprintf("%s: %s", repo.root, repo.treeErr))
 		}
 	}
 
@@ -565,7 +565,9 @@ func timer(enabled bool) func(string) {
 
 // describeAll inspects repositories concurrently, since each one costs several git
 // invocations and a tree of hundreds of repositories is otherwise dominated by that wait.
-func describeAll(roots []string, refPatterns []string, jobs int) ([]*repository, error) {
+// A repository git refuses to read is reported and skipped the way rg reports an unreadable
+// directory, because one broken .git among hundreds must not cost the whole search.
+func describeAll(roots []string, refPatterns []string, jobs int, report func(string)) []*repository {
 	described := make([]*repository, len(roots))
 	errs := make([]error, len(roots))
 
@@ -589,11 +591,12 @@ func describeAll(roots []string, refPatterns []string, jobs int) ([]*repository,
 	var repos []*repository
 	for index, err := range errs {
 		if err != nil {
-			return nil, err
+			report(fmt.Sprintf("%s: %s", roots[index], err))
+			continue
 		}
 		if described[index] != nil {
 			repos = append(repos, described[index])
 		}
 	}
-	return repos, nil
+	return repos
 }

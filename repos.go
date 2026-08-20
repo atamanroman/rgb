@@ -1,6 +1,7 @@
 package main
 
 import (
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -52,17 +53,17 @@ func discoverRepositories(searchPaths []string) ([]string, error) {
 	var roots []string
 
 	for _, start := range searchPaths {
-		// A path may name a file that only exists on another branch, so walking begins at
-		// the nearest ancestor that is actually present.
-		start, found := nearestDirectory(start)
+		// A path may name a file that only exists on another branch, so the repository
+		// holding it is looked up from the nearest ancestor that is actually present.
+		anchor, found := nearestDirectory(start)
 		if !found {
 			continue
 		}
 
 		// A bare repository has no .git directory to find, and no working copy either.
-		if bare, err := gitOutputIn(start, "rev-parse", "--is-bare-repository"); err == nil &&
+		if bare, err := gitOutputIn(anchor, "rev-parse", "--is-bare-repository"); err == nil &&
 			strings.TrimSpace(string(bare)) == "true" {
-			if root, err := gitOutputIn(start, "rev-parse", "--absolute-git-dir"); err == nil {
+			if root, err := gitOutputIn(anchor, "rev-parse", "--absolute-git-dir"); err == nil {
 				bareRoot := resolve(strings.TrimSpace(string(root)))
 				if _, done := seen[bareRoot]; !done {
 					seen[bareRoot] = struct{}{}
@@ -73,7 +74,7 @@ func discoverRepositories(searchPaths []string) ([]string, error) {
 		}
 
 		// A path inside a repository should search that repository, the way git does.
-		if root, found := enclosingRepository(start); found {
+		if root, found := enclosingRepository(anchor); found {
 			root = resolve(root)
 			if _, done := seen[root]; !done {
 				seen[root] = struct{}{}
@@ -81,11 +82,18 @@ func discoverRepositories(searchPaths []string) ([]string, error) {
 			}
 		}
 
+		// Only a directory that exists has a tree under it worth walking.
+		// Escalating to an ancestor here would search whatever else that ancestor holds, and
+		// for a mistyped absolute path the ancestor is the filesystem root.
+		if info, err := os.Stat(start); err != nil || !info.IsDir() {
+			continue
+		}
+
 		walkErr := filepath.WalkDir(start, func(path string, entry fs.DirEntry, err error) error {
 			if err != nil {
 				return nil
 			}
-			if !entry.IsDir() || entry.Name() != ".git" {
+			if entry.Name() != ".git" || !marksRepository(path) {
 				return nil
 			}
 			root := resolve(filepath.Dir(path))
@@ -93,7 +101,11 @@ func discoverRepositories(searchPaths []string) ([]string, error) {
 				seen[root] = struct{}{}
 				roots = append(roots, root)
 			}
-			return fs.SkipDir
+			if entry.IsDir() {
+				return fs.SkipDir
+			}
+			// Returning SkipDir for a file would abandon the rest of its directory.
+			return nil
 		})
 		if walkErr != nil {
 			return nil, walkErr
@@ -123,7 +135,7 @@ func nearestDirectory(path string) (string, bool) {
 
 func enclosingRepository(dir string) (string, bool) {
 	for current := dir; ; {
-		if info, err := os.Stat(filepath.Join(current, ".git")); err == nil && info.IsDir() {
+		if marksRepository(filepath.Join(current, ".git")) {
 			return current, true
 		}
 		parent := filepath.Dir(current)
@@ -132,6 +144,31 @@ func enclosingRepository(dir string) (string, bool) {
 		}
 		current = parent
 	}
+}
+
+// marksRepository reports whether this .git path is a repository marker.
+// A linked worktree and a submodule hold a file pointing at the real git directory rather
+// than a directory of their own, and both are repositories rgb can search.
+func marksRepository(gitPath string) bool {
+	info, err := os.Lstat(gitPath)
+	if err != nil {
+		return false
+	}
+	if info.IsDir() {
+		return true
+	}
+	if !info.Mode().IsRegular() {
+		return false
+	}
+
+	file, err := os.Open(gitPath)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	prefix := make([]byte, len("gitdir: "))
+	read, _ := io.ReadFull(file, prefix)
+	return string(prefix[:read]) == "gitdir: "
 }
 
 // describe collects everything rgb needs to know about one repository: which refs to

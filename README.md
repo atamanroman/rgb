@@ -155,14 +155,17 @@ Ask rgb where the time went with `--verbose`.
 ## Behavior worth knowing
 
 Branch content covers tracked, non-symlink files only.
-Submodules are not descended into.
+A submodule is a commit to its parent, so no branch of the parent ever contributes its content.
 
 Branch content is searched whatever `.gitignore` says, because a tracked file is committed by definition.
 Your working copy is searched exactly as rg would search it, so hidden files still need `--hidden`.
 
 Bare repositories work, and are searched entirely from git since they have no working copy.
 
-Repositories nested inside another repository are not discovered, since the walk stops at each repository boundary.
+Every repository under the search path is discovered, including one checked out inside another and one reached through a linked worktree or a submodule.
+Each is searched in its own right, so a nested repository is labelled with its own branches rather than the enclosing one's.
+
+A repository git refuses to read is reported on stderr and skipped, since one broken `.git` in a workspace of hundreds must not cost the whole search.
 
 A filter that matches nothing is not an error, just no match.
 
