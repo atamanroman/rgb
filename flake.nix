@@ -13,16 +13,38 @@
 
         inherit (pkgs) lib;
 
+        zolaSrc = pkgs.fetchFromGitHub {
+          owner = "getzola";
+          repo = "zola";
+          rev = "v0.23.2";
+          hash = "sha256-pdePZ8w+cUXA62wkCqtSBwtHNCBSmJQ0kqyOq+0k06o=";
+        };
+
+        zola = pkgs.zola.overrideAttrs {
+          version = "0.23.2";
+          src = zolaSrc;
+          doCheck = false;
+          cargoDeps = pkgs.rustPlatform.fetchCargoVendor {
+            src = zolaSrc;
+            hash = "sha256-KTDsj6mOh8x4JtUL52lLARszmvMyvC49+MlnwHYaSq4=";
+          };
+        };
+
         # rgb shells out to both at runtime, and the test suite builds throwaway repos.
         runtimeInputs = [ pkgs.git pkgs.ripgrep ];
 
-        # cleanSource drops .git and editor litter; the rest are files that do not
-        # affect the build and would only cause rebuilds.
+        # Keep site-only changes from rebuilding the Go package.
         src = lib.cleanSourceWith {
           src = lib.cleanSource ./.;
           filter = path: type:
-            let name = builtins.baseNameOf path; in
-            !(type == "regular" && builtins.elem name [
+            let
+              name = builtins.baseNameOf path;
+              relative = lib.removePrefix (toString ./. + "/") (toString path);
+              siteOnly = relative == ".gitmodules"
+                || relative == "site"
+                || lib.hasPrefix "site/" relative;
+            in
+            !siteOnly && !(type == "regular" && builtins.elem name [
               "rgb"
               "flake.nix"
               "flake.lock"
@@ -89,15 +111,34 @@
 
           touch $out
         '';
+
+        site = pkgs.stdenvNoCC.mkDerivation {
+          pname = "rgb-site";
+          version = "0.1.0";
+          src = lib.cleanSource ./site;
+          nativeBuildInputs = [ zola ];
+
+          buildPhase = ''
+            runHook preBuild
+            zola check
+            runHook postBuild
+          '';
+
+          installPhase = ''
+            runHook preInstall
+            zola build --output-dir $out
+            runHook postInstall
+          '';
+        };
       in
       {
         packages = {
           default = rgb;
-          rgb = rgb;
+          inherit rgb site;
         };
 
         checks = {
-          inherit lint race;
+          inherit lint race site;
           build = rgb;
         };
 
@@ -108,6 +149,8 @@
             pkgs.ripgrep
             pkgs.just
             pkgs.lefthook
+            pkgs.nodejs
+            zola
           ];
         };
       });
