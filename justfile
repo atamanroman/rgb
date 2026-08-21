@@ -1,9 +1,19 @@
 _default:
     @just --list
 
-# Build the rgb binary into ./rgb
-build:
-    go build -o rgb .
+# Build rgb and the site, or only the named targets
+build *targets:
+    #!/usr/bin/env sh
+    set -eu
+    targets={{ quote(targets) }}
+    [ -n "$targets" ] || targets="rgb site"
+    for target in $targets; do
+        case "$target" in
+            rgb) go build -o rgb . ;;
+            site) (cd site && zola build) ;;
+            *) echo "unknown build target: $target (expected rgb or site)" >&2; exit 2 ;;
+        esac
+    done
 
 # Install rgb into ~/.local/bin
 install:
