@@ -2,12 +2,17 @@
   description = "rgb — run ripgrep across every git branch";
 
   inputs = {
+    self.submodules = true;
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
   };
 
   outputs = { self, nixpkgs, flake-utils }:
-    flake-utils.lib.eachDefaultSystem (system:
+    flake-utils.lib.eachSystem [
+      "aarch64-darwin"
+      "aarch64-linux"
+      "x86_64-linux"
+    ] (system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
 
@@ -116,7 +121,9 @@
           pname = "rgb-site";
           version = "0.1.0";
           src = lib.cleanSource ./site;
-          nativeBuildInputs = [ zola ];
+          # Zola initializes reqwest even for local load_data calls, so its client
+          # still needs CA roots in the build sandbox.
+          nativeBuildInputs = [ zola pkgs.cacert ];
 
           buildPhase = ''
             runHook preBuild
@@ -153,5 +160,60 @@
             zola
           ];
         };
-      });
+      })
+    // (let
+      pkgs = nixpkgs.legacyPackages.x86_64-linux;
+
+      deploySite = pkgs.stdenvNoCC.mkDerivation {
+        name = "deploy-rgb-site";
+        isEffect = true;
+        secretsMap = builtins.toJSON {
+          cloudflare = "cloudflare";
+        };
+        nativeBuildInputs = [
+          pkgs.cacert
+          pkgs.jq
+          pkgs.wrangler
+        ];
+        phases = [
+          "initPhase"
+          "effectPhase"
+        ];
+
+        initPhase = ''
+          exec </dev/null
+          export HOME=/build/home
+          mkdir -p "$HOME"
+        '';
+
+        effectPhase = ''
+          export CLOUDFLARE_API_TOKEN="$(${pkgs.jq}/bin/jq -er \
+            '.cloudflare.data.api_token' "$HERCULES_CI_SECRETS_JSON")"
+          export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
+          export NODE_EXTRA_CA_CERTS="$SSL_CERT_FILE"
+
+          work=$(mktemp -d)
+          mkdir "$work/public"
+          cp -R ${self.packages.x86_64-linux.site}/. "$work/public/"
+          cp ${./site/wrangler.toml} "$work/wrangler.toml"
+
+          cd "$work"
+          ${pkgs.wrangler}/bin/wrangler deploy
+        '';
+      };
+    in
+    {
+      herculesCI = { primaryRepo, ... }: {
+        onPush.default.outputs.effects.deploy =
+          if primaryRepo.branch or null == "main" then
+            { run = deploySite; }
+          else
+            {
+              dependencies = deploySite.inputDerivation // {
+                isEffect = false;
+                buildDependenciesOnly = true;
+              };
+            };
+      };
+    });
 }

@@ -1,3 +1,11 @@
 /rgb
 /result
 /site/public
+
+# wrangler files
+.wrangler
+.dev.vars*
+!.dev.vars.example
+.env*
+!.env.example
+/wrangler.jsonc
