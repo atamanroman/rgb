@@ -127,7 +127,7 @@
 
           buildPhase = ''
             runHook preBuild
-            zola check
+            zola check --skip-external-links
             runHook postBuild
           '';
 
