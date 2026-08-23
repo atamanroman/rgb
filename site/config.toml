@@ -23,6 +23,7 @@ menu_links = [
   { name = "Home", url = "$BASE_URL/" },
   { name = "Install", url = "$BASE_URL/#install" },
   { name = "Source", url = "https://github.com/atamanroman/rgb" },
+  { name = "Projects", url = "https://www.atamanroman.dev/projects/" },
 ]
 
 [extra.brand]
